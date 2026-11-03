@@ -4,6 +4,7 @@ import {
   getContracts,
   getFinance,
   getReservations,
+  inspectClientDeletion,
   saveClients,
 } from "../../services/dataService.js";
 import { getCheckoutChecklists, getCheckoutOccurrences } from "../../services/checkoutService.js";
@@ -24,6 +25,7 @@ export function createClientsPage() {
   let searchQuery = "";
   let pageSize = 10;
   let currentPage = 1;
+  let deletingClient = false;
 
   const page = document.createElement("section");
   const header = createHeader();
@@ -202,16 +204,36 @@ export function createClientsPage() {
     renderClients();
   }
 
-  function deleteClient(clientId) {
-    const shouldDelete = window.confirm("Tem certeza que deseja excluir este cliente?");
-
-    if (!shouldDelete) {
-      return;
+  async function deleteClient(clientId) {
+    if (deletingClient) return;
+    deletingClient = true;
+    try {
+      const inspection = await inspectClientDeletion(clientId);
+      if (!inspection.ok) {
+        window.alert(inspection.error?.message || "Não foi possível verificar os vínculos. Cliente preservado.");
+        return;
+      }
+      const preview = inspection.preview;
+      const s = preview.summary;
+      const d = preview.dependencies;
+      const summary = `Reservas vinculadas: ${s.total}\nFuturas: ${s.future} · Em andamento: ${s.ongoing} · Passadas: ${s.past}\nConfirmadas: ${s.confirmed} · Canceladas: ${s.cancelled}\nPré-reservas: ${s.preReserved} · Reservadas: ${s.reserved}\nFinanceiro: ${d.finance} · Contratos: ${d.contracts}\nChecklists: ${d.checklists} · Ocorrências: ${d.occurrences} · Fotos: ${d.photos}\nHistóricos sem identificação: ${d.unresolvedHistory}`;
+      if (!preview.can_delete) {
+        window.alert(`${summary}\n\nExclusão bloqueada: há histórico, vínculos ou dados que precisam de revisão. Nenhum registro foi excluído.`);
+        return;
+      }
+      if (!window.confirm(`${summary}\n\nExcluir definitivamente este cliente${s.total ? ` e as ${s.total} reservas vinculadas` : ""}? Esta ação exige confirmação e será revalidada pelo servidor.`)) return;
+      const result = await deleteStoredClient(clientId, preview);
+      if (!result.ok) {
+        window.alert(result.error?.message || "Exclusão não confirmada. Cliente mantido na tela.");
+        return;
+      }
+      clients = clients.filter((client) => client.id !== clientId);
+      renderClients();
+    } catch {
+      window.alert("Não foi possível confirmar a exclusão. Confira os dados online antes de repetir.");
+    } finally {
+      deletingClient = false;
     }
-
-    clients = clients.filter((client) => client.id !== clientId);
-    deleteStoredClient(clientId);
-    renderClients();
   }
 
   function createHeader() {

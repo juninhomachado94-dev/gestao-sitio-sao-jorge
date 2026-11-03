@@ -1,5 +1,6 @@
 import { supabase } from "../../services/supabaseClient.js";
 import { contractTemplates } from "./contractTemplates.js";
+import { canAccessAdminData, captureAdminSession, registerAdminCleanup } from "../../services/adminSessionScope.js";
 
 const CONTRACT_TEMPLATES_STORAGE_KEY = "sitio-sao-jorge-contract-templates";
 let templatesChannel = null;
@@ -17,11 +18,14 @@ export function getStoredContractTemplates() {
 }
 
 export async function getContractTemplates() {
+  const currentSession = captureAdminSession();
   try {
     const { data, error } = await supabase
       .from("contract_templates")
       .select("id,name,content,is_default,created_at,updated_at")
       .order("created_at", { ascending: true });
+
+    if (!currentSession()) return [];
 
     if (error) {
       console.error("Erro ao carregar modelos de contrato no Supabase:", error);
@@ -146,10 +150,13 @@ export async function saveContractTemplatesBackup(templates) {
 }
 
 export function saveStoredContractTemplates(templates) {
+  if (!canAccessAdminData()) return;
   window.localStorage.setItem(CONTRACT_TEMPLATES_STORAGE_KEY, JSON.stringify(normalizeTemplates(templates)));
 }
 
 export function subscribeToContractTemplates(onChange) {
+  if (!canAccessAdminData()) return null;
+  const currentSession = captureAdminSession();
   templatesSubscribers.add(onChange);
 
   if (templatesChannel) {
@@ -159,13 +166,20 @@ export function subscribeToContractTemplates(onChange) {
   templatesChannel = supabase
     .channel("contract-templates-realtime")
     .on("postgres_changes", { event: "*", schema: "public", table: "contract_templates" }, async () => {
+      if (!currentSession()) return;
       const templates = await getContractTemplates();
-      templatesSubscribers.forEach((callback) => callback(templates));
+      if (currentSession()) templatesSubscribers.forEach((callback) => callback(templates));
     })
     .subscribe((status) => {
       console.log("Status Realtime modelos de contrato:", status);
     });
 
+  const ownedChannel = templatesChannel;
+  registerAdminCleanup(() => {
+    supabase.removeChannel(ownedChannel);
+    if (templatesChannel === ownedChannel) templatesChannel = null;
+    templatesSubscribers.clear();
+  });
   return templatesChannel;
 }
 
@@ -184,6 +198,7 @@ function getDefaultContractTemplates() {
 }
 
 function readStoredTemplates() {
+  if (!canAccessAdminData()) return [];
   try {
     const stored = window.localStorage.getItem(CONTRACT_TEMPLATES_STORAGE_KEY);
     const templates = stored ? JSON.parse(stored) : [];

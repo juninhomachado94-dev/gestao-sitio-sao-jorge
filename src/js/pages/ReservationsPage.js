@@ -1,6 +1,6 @@
 import { createStatusBadge } from "../components/StatusBadge.js";
-import { removeReservationRevenues, syncReservationRevenues } from "./financeStore.js";
-import { getClients, getReservations, saveReservations } from "../../services/dataService.js";
+import { removeReservationRevenues } from "./financeStore.js";
+import { getClients, getReservations, saveReservations, saveReservationTransaction } from "../../services/dataService.js";
 import { formatCurrency } from "../../services/privacyService.js";
 import { getCurrentAuthUser } from "../../services/authService.js";
 import { filterValidReservations, getDisplayClientName } from "../../services/recordIntegrityService.js";
@@ -43,18 +43,29 @@ const eventTypeOptions = [
 const paymentMethodOptions = ["Pix", "Dinheiro", "Cartão", "Transferência", "Outro"];
 const paymentStatusOptions = ["Pendente", "Sinal pago", "Pago completo"];
 const reservationStatusOptions = ["Pré-reserva", "Reservada", "Confirmada", "Cancelada"];
+let reservationPageWithDraft = null;
 
 export function createReservationsPage() {
+  // Realtime may recreate the page; keep the open draft and its retry identifier.
+  if (reservationPageWithDraft?.isConnected
+    && reservationPageWithDraft.querySelector(".reservation-modal:not([hidden])")) return reservationPageWithDraft;
   const clients = getStoredClients();
   let reservations = getStoredReservations();
   let checklists = getCheckoutChecklists();
   let occurrences = getCheckoutOccurrences();
   let editingReservationId = null;
+  let pendingReservationId = null;
+  let expectedReservation = null;
+  let isSaving = false;
   let currentPage = 1;
 
   const page = document.createElement("section");
   const header = createHeader();
   const tableHost = document.createElement("div");
+  const saveFeedback = document.createElement("p");
+  saveFeedback.className = "reservation-save-feedback";
+  saveFeedback.setAttribute("role", "status");
+  saveFeedback.hidden = true;
   const listControls = createReservationListControls(() => {
     currentPage = 1;
     renderReservations();
@@ -77,7 +88,8 @@ export function createReservationsPage() {
   page.setAttribute("aria-labelledby", "reservations-title");
   tableHost.className = "reservations-page__table-host";
 
-  page.append(header.element, listControls.element, tableHost, listControls.pagination, modal.element, checkoutModal.element);
+  page.append(header.element, saveFeedback, listControls.element, tableHost, listControls.pagination, modal.element, checkoutModal.element);
+  reservationPageWithDraft = page;
 
   renderReservations();
 
@@ -127,7 +139,11 @@ export function createReservationsPage() {
   }
 
   function openCreateModal() {
+    if (isSaving) return;
     editingReservationId = null;
+    saveFeedback.hidden = true;
+    pendingReservationId = null;
+    expectedReservation = null;
     modal.open({
       title: "Nova reserva",
       reservation: emptyReservation,
@@ -135,6 +151,7 @@ export function createReservationsPage() {
   }
 
   function openEditModal(reservationId) {
+    if (isSaving) return;
     const reservation = reservations.find((item) => item.id === reservationId);
 
     if (!reservation) {
@@ -142,6 +159,9 @@ export function createReservationsPage() {
     }
 
     editingReservationId = reservationId;
+    saveFeedback.hidden = true;
+    expectedReservation = { ...reservation };
+    pendingReservationId = null;
     modal.open({
       title: "Editar reserva",
       reservation,
@@ -149,7 +169,10 @@ export function createReservationsPage() {
   }
 
   function closeModal() {
+    if (isSaving) return;
     editingReservationId = null;
+    pendingReservationId = null;
+    expectedReservation = null;
     modal.close();
   }
 
@@ -178,7 +201,8 @@ export function createReservationsPage() {
     checkoutModal.close();
   }
 
-  function saveReservation(formData) {
+  async function saveReservation(formData) {
+    if (isSaving) return;
     const validationMessage = validateReservation(formData, reservations, editingReservationId);
 
     if (validationMessage) {
@@ -186,38 +210,38 @@ export function createReservationsPage() {
       return;
     }
 
+    const selectedClient = clients.find((client) => client.id === formData.clientId);
+    if (!editingReservationId) pendingReservationId ??= crypto.randomUUID();
     const reservationData = {
+      ...(editingReservationId ? expectedReservation : {}),
       ...formData,
+      id: editingReservationId || pendingReservationId,
+      clientName: selectedClient?.name || expectedReservation?.clientName || "",
       totalValue: Number(formData.totalValue),
       depositValue: Number(formData.depositValue || 0),
+      remainingValue: Number(formData.remainingValue),
     };
-    let savedReservation = null;
-
-    if (editingReservationId) {
-      reservations = reservations.map((reservation) => {
-        if (reservation.id !== editingReservationId) {
-          return reservation;
-        }
-
-        savedReservation = { ...reservation, ...reservationData };
-
-        return savedReservation;
-      });
-    } else {
-      savedReservation = {
-        id: `reserva-${Date.now()}`,
-        ...reservationData,
-      };
-      reservations = [
-        savedReservation,
-        ...reservations,
-      ];
+    isSaving = true;
+    modal.setSaving(true);
+    try {
+      const result = await saveReservationTransaction(reservationData, expectedReservation);
+      if (!result.ok) {
+        modal.showError(result.error?.message || "Não foi possível confirmar a gravação da reserva.");
+        return;
+      }
+      reservations = upsertById(reservations, result.reservation);
+      isSaving = false;
+      modal.setSaving(false);
+      closeModal();
+      renderReservations();
+      saveFeedback.textContent = "Reserva salva com sucesso.";
+      saveFeedback.hidden = false;
+    } catch {
+      modal.showError("Não foi possível confirmar a gravação. Seus campos foram preservados; tente novamente.");
+    } finally {
+      isSaving = false;
+      modal.setSaving(false);
     }
-
-    syncReservationFinance(savedReservation);
-    saveStoredReservations(reservations);
-    closeModal();
-    renderReservations();
   }
 
   async function saveChecklist({ reservation, items }) {
@@ -271,16 +295,6 @@ export function createReservationsPage() {
     removeReservationRevenues(reservationId);
     saveStoredReservations(reservations);
     renderReservations();
-  }
-
-  function syncReservationFinance(reservation) {
-    const client = clients.find((item) => item.id === reservation?.clientId);
-
-    if (!reservation || !client) {
-      return;
-    }
-
-    syncReservationRevenues(reservation, client);
   }
 
   function createHeader() {
@@ -1308,6 +1322,9 @@ function createReservationModal({ clients, onSubmit, onClose }) {
       error.hidden = true;
       fillReservationForm(fields, reservation);
       updateRemainingValue();
+      if (reservation.id && reservation.remainingValue !== undefined) {
+        fields.remainingValue.input.value = reservation.remainingValue;
+      }
       overlay.hidden = false;
       fields.clientId.input.focus();
     },
@@ -1318,6 +1335,14 @@ function createReservationModal({ clients, onSubmit, onClose }) {
     showError(message) {
       error.textContent = message;
       error.hidden = false;
+    },
+    setSaving(saving) {
+      Object.values(fields).forEach((field) => { field.input.disabled = saving; });
+      submitButton.disabled = saving;
+      cancelButton.disabled = saving;
+      closeButton.disabled = saving;
+      submitButton.textContent = saving ? "Salvando..." : "Salvar reserva";
+      form.setAttribute("aria-busy", String(saving));
     },
   };
 
@@ -1398,6 +1423,7 @@ function readReservationFormData(fields) {
     eventType: fields.eventType.input.value,
     totalValue: fields.totalValue.input.value,
     depositValue: fields.depositValue.input.value,
+    remainingValue: fields.remainingValue.input.value,
     paymentMethod: fields.paymentMethod.input.value,
     paymentStatus: fields.paymentStatus.input.value,
     reservationStatus: fields.reservationStatus.input.value,

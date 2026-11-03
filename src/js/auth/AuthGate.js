@@ -117,7 +117,7 @@ function authenticateWithLegacyLocalAccess(email, password) {
   return Boolean(legacyUser && legacyPassword && email === legacyUser && password === legacyPassword);
 }
 
-function createLoadingScreen() {
+export function createLoadingScreen() {
   const wrapper = document.createElement("section");
   const card = document.createElement("div");
   const brand = document.createElement("div");
@@ -152,7 +152,7 @@ function createLoadingScreen() {
   return wrapper;
 }
 
-function createAuthShell({ eyebrow, title, description, buttonLabel }) {
+export function createAuthShell({ eyebrow, title, description, buttonLabel }) {
   const wrapper = document.createElement("section");
   const card = document.createElement("form");
   const brand = document.createElement("div");
@@ -210,7 +210,7 @@ function createAuthShell({ eyebrow, title, description, buttonLabel }) {
   };
 }
 
-function createAuthField(label, type, name) {
+export function createAuthField(label, type, name) {
   const wrapper = document.createElement("label");
   const labelText = document.createElement("span");
   const input = document.createElement("input");
@@ -226,7 +226,7 @@ function createAuthField(label, type, name) {
   return { wrapper, input };
 }
 
-function showAuthError(element, message) {
+export function showAuthError(element, message) {
   element.textContent = message;
   element.hidden = false;
 }

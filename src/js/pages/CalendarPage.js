@@ -1,14 +1,15 @@
 import { createStatusBadge, getStatusClass } from "../components/StatusBadge.js";
 import { getClients, getContracts, getFinance, getReservations } from "../../services/dataService.js";
 import { formatCurrency } from "../../services/privacyService.js";
-import { filterValidReservations } from "../../services/recordIntegrityService.js";
+import { getDisplayClientName } from "../../services/recordIntegrityService.js";
 
 const statusLabels = ["Livre", "Pré-reserva", "Reservada", "Confirmada", "Cancelada"];
 const weekdayLabels = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"];
 
 export function createCalendarPage() {
   const today = new Date();
-  const reservations = filterValidReservations(getStoredReservations(), getStoredClients());
+  // Occupancy must not disappear when the linked client is missing or still loading.
+  const reservations = getStoredReservations();
   const finance = getFinance();
   let currentMonth = new Date(today.getFullYear(), today.getMonth(), 1);
   let selectedDateKey = toDateKey(today);
@@ -208,7 +209,7 @@ function createDayDetails(dateKey, reservations, finance) {
 
     card.className = "calendar-details__card";
     client.className = "calendar-details__client";
-    client.textContent = getClientName(reservation.clientId);
+    client.textContent = getClientName(reservation);
     status.classList.add("calendar-details__status");
 
     notes.className = "calendar-details__notes";
@@ -339,7 +340,7 @@ function createReservationInfoBlocks(reservation) {
     {
       title: "Cliente",
       items: [
-        ["Nome", getClientName(reservation.clientId)],
+        ["Nome", getClientName(reservation)],
         ["Evento", reservation.eventType || "Não informado"],
       ],
     },
@@ -477,14 +478,21 @@ function getPrimaryStatus(reservations) {
     return "Livre";
   }
 
-  const priority = ["Confirmada", "Reservada", "Pré-reserva", "Cancelada"];
-  return priority.find((status) => reservations.some((reservation) => (
+  const priority = ["Confirmada", "Reservada", "Pré-reserva"];
+  const activeStatus = priority.find((status) => reservations.some((reservation) => (
     reservation.reservationStatus === status
-  ))) ?? "Livre";
+  )));
+  if (activeStatus) return activeStatus;
+
+  // The conflict check treats every non-cancelled status as potentially occupied.
+  const activeReservation = reservations.find((reservation) => reservation.reservationStatus !== "Cancelada");
+  return activeReservation
+    ? activeReservation.reservationStatus || "Status não informado"
+    : "Cancelada";
 }
 
-function getClientName(clientId) {
-  return getStoredClients().find((client) => client.id === clientId)?.name ?? "Cliente não encontrado";
+function getClientName(reservation) {
+  return getDisplayClientName(reservation, getStoredClients(), "Reserva sem cliente vinculado");
 }
 
 function getStoredGeneratedContracts() {

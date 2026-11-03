@@ -1,5 +1,6 @@
 ﻿const CLIENTS_STORAGE_KEY = "clientes";
 const RESERVATIONS_STORAGE_KEY = "reservas";
+import { canAccessAdminData, captureAdminSession } from "./adminSessionScope.js";
 const FINANCE_STORAGE_KEY = "sitio-sao-jorge-finance";
 const CONTRACTS_STORAGE_KEY = "sitio-sao-jorge-generated-contracts";
 const SETTINGS_STORAGE_KEY = "sitio-sao-jorge-settings";
@@ -45,19 +46,86 @@ export function saveClients(data) {
   writeValue(CLIENTS_STORAGE_KEY, sanitizeList(data, "clientes"));
 }
 
-export function deleteClient(clientId) {
-  if (!clientId) {
-    return;
+export async function inspectClientDeletion(clientId) {
+  return requestClientDeletion(clientId);
+}
+
+export async function deleteClient(clientId, confirmation) {
+  if (confirmation?.client_id !== clientId || confirmation?.can_delete !== true
+    || !/^[a-f0-9]{32}$/.test(confirmation?.snapshot || "")
+    || !Array.isArray(confirmation?.reservation_ids)
+    || confirmation.reservation_ids.some((id) => typeof id !== "string")
+    || new Set(confirmation.reservation_ids).size !== confirmation.reservation_ids.length) {
+    return { ok: false, error: new Error("Confira os vínculos e confirme a exclusão antes de continuar.") };
   }
+  return requestClientDeletion(clientId, confirmation);
+}
 
-  const clients = sanitizeList(readList(CLIENTS_STORAGE_KEY), "clientes")
-    .filter((client) => client.id !== clientId);
-
-  clientsMutationVersion += 1;
-  writeValue(CLIENTS_STORAGE_KEY, clients);
-
-  if (useOnlineDatabase) {
-    deleteOnlineClient(clientId);
+async function requestClientDeletion(clientId, confirmation = null) {
+  const currentSession = captureAdminSession();
+  if (!clientId || !useOnlineDatabase || !currentSession()) {
+    return { ok: false, error: new Error("A exclusão exige uma sessão online válida.") };
+  }
+  try {
+    const supabase = await getSupabaseClient();
+    const session = await supabase.auth.getSession();
+    if (session.error || !session.data?.session || !currentSession()) {
+      return { ok: false, error: new Error("Entre com sua sessão administrativa online para conferir os vínculos.") };
+    }
+    const { data, error } = await supabase.rpc("delete_client_transaction", {
+      p_client_id: clientId,
+      p_expected_snapshot: confirmation?.snapshot ?? null,
+      p_confirm: Boolean(confirmation),
+    });
+    if (!currentSession()) throw new Error("Sessão encerrada. Confira o estado online antes de repetir.");
+    if (error) {
+      return { ok: false, error: ["PGRST202", "42883"].includes(error.code)
+        ? new Error("Exclusão segura ainda não instalada. Nenhum sucesso foi confirmado.") : error };
+    }
+    if (data?.ok !== true || data.client_id !== clientId
+      || !Array.isArray(data.reservation_ids)
+      || data.reservation_ids.some((id) => typeof id !== "string")
+      || new Set(data.reservation_ids).size !== data.reservation_ids.length) {
+      throw new Error("Resposta do servidor não confirmada. Atualize os dados antes de repetir.");
+    }
+    if (!confirmation) {
+      const counts = ["total", "future", "ongoing", "past", "confirmed", "cancelled", "preReserved", "reserved", "invalid"];
+      const links = ["finance", "contracts", "checklists", "occurrences", "photos", "unresolvedHistory"];
+      if (data.deleted !== false || !/^[a-f0-9]{32}$/.test(data.snapshot || "")
+        || typeof data.can_delete !== "boolean"
+        || counts.some((key) => !Number.isSafeInteger(data.summary?.[key]) || data.summary[key] < 0)
+        || links.some((key) => !Number.isSafeInteger(data.dependencies?.[key]) || data.dependencies[key] < 0)
+        || data.summary.total !== data.reservation_ids.length
+        || (data.can_delete && (data.summary.invalid !== 0 || links.some((key) => data.dependencies[key] !== 0)))) {
+        throw new Error("Inventário incompleto. Exclusão bloqueada para preservar o histórico.");
+      }
+      return { ok: true, preview: data };
+    }
+    const expectedIds = new Set(confirmation.reservation_ids);
+    if (data.deleted !== true || data.snapshot !== confirmation.snapshot
+      || data.reservation_ids.length !== expectedIds.size
+      || data.reservation_ids.some((id) => !expectedIds.has(id))) {
+      throw new Error("Exclusão não confirmada. Confira os registros online antes de repetir.");
+    }
+    // Only acknowledged IDs leave the local view; no list-difference synchronization.
+    try {
+      const readCache = (key) => {
+        const value = JSON.parse(window.localStorage.getItem(key) ?? "[]");
+        if (!Array.isArray(value)) throw new Error("Cache inválido; não sobrescrever.");
+        return value;
+      };
+      const nextReservations = readCache(RESERVATIONS_STORAGE_KEY).filter((item) => !expectedIds.has(item?.id));
+      const nextClients = readCache(CLIENTS_STORAGE_KEY).filter((item) => item?.id !== clientId);
+      clientsMutationVersion += 1;
+      reservationsMutationVersion += 1;
+      writeValue(RESERVATIONS_STORAGE_KEY, nextReservations);
+      writeValue(CLIENTS_STORAGE_KEY, nextClients);
+    } catch {
+      return { ok: false, serverConfirmed: true, error: new Error("Exclusão confirmada no servidor, mas o cache local não foi atualizado. Confira os dados online antes de repetir; não limpe o armazenamento.") };
+    }
+    return { ok: true, clientId, reservationIds: data.reservation_ids };
+  } catch (error) {
+    return { ok: false, error: new Error(error?.message || "Não foi possível confirmar a exclusão. Confira a conexão antes de repetir.") };
   }
 }
 
@@ -76,6 +144,50 @@ export function saveReservations(data) {
   }
 
   writeValue(RESERVATIONS_STORAGE_KEY, sanitizeList(data, "reservas"));
+}
+
+export async function saveReservationTransaction(reservation, expectedReservation = null) {
+  const currentSession = captureAdminSession();
+  if (!reservation?.id || !useOnlineDatabase) {
+    return { ok: false, error: new Error("A gravação confirmada exige conexão com o banco online.") };
+  }
+  try {
+    const supabase = await getSupabaseClient();
+    const session = await supabase.auth.getSession();
+    if (!currentSession()) return { ok: false, error: new Error("Sessao encerrada antes da gravacao.") };
+    if (session.error || !session.data?.session) {
+      return { ok: false, error: new Error("Entre com uma sessão online válida para salvar a reserva.") };
+    }
+    const { data, error } = await supabase.rpc("save_reservation_transaction", {
+      p_reservation: mapReservationToSupabase(reservation),
+      p_expected_reservation: expectedReservation ? mapReservationToSupabase(expectedReservation) : null,
+    });
+    if (!currentSession()) return { ok: false, error: new Error("Sessao encerrada. Confira a reserva online ao entrar novamente antes de repetir.") };
+    if (error) {
+      return { ok: false, error: ["PGRST202", "42883"].includes(error.code)
+        ? new Error("Salvamento transacional ainda não configurado. Nenhuma confirmação foi emitida.") : error };
+    }
+    if (data?.ok !== true || String(data.reservation?.id) !== String(reservation.id)
+      || !Array.isArray(data.finance_entries)
+      || data.finance_entries.some((entry) => String(entry.reservation_id) !== String(reservation.id))) {
+      return { ok: false, error: new Error("Resposta de gravação não confirmada. Tente novamente com os mesmos dados.") };
+    }
+    const savedReservation = mapReservationFromSupabase(data.reservation);
+    const storedReservations = readList(RESERVATIONS_STORAGE_KEY);
+    reservationsMutationVersion += 1;
+    writeValue(RESERVATIONS_STORAGE_KEY, [savedReservation, ...storedReservations.filter((item) => item.id !== savedReservation.id)]);
+    const storedFinance = normalizeFinance(readValue(FINANCE_STORAGE_KEY, emptyFinance));
+    const linkedFinance = mapFinanceFromSupabase(data.finance_entries);
+    const mergedFinance = Object.fromEntries(Object.keys(emptyFinance).map((key) => [key, [
+      ...storedFinance[key].filter((entry) => (entry.reservationId ?? entry.reservation_id) !== savedReservation.id),
+      ...linkedFinance[key],
+    ]]));
+    financeMutationVersion += 1;
+    writeValue(FINANCE_STORAGE_KEY, mergedFinance);
+    return { ok: true, reservation: savedReservation, error: null };
+  } catch {
+    return { ok: false, error: new Error("Não foi possível confirmar a gravação. Confira a conexão e tente novamente com os mesmos dados.") };
+  }
 }
 
 export function getFinance() {
@@ -236,11 +348,13 @@ export async function clearAllData({ keepOwnerSignature = false } = {}) {
 }
 
 export async function subscribeToRealtimeChanges(onChange) {
+  const currentSession = captureAdminSession();
   if (!useOnlineDatabase || realtimeChannel) {
     return () => {};
   }
 
   const supabase = await getSupabaseClient();
+  if (!currentSession()) return () => {};
   realtimeChannel = supabase
     .channel("sitio-sao-jorge-realtime")
     .on("postgres_changes", { event: "*", schema: "public", table: "clients" }, handleRealtimeChange)
@@ -251,17 +365,18 @@ export async function subscribeToRealtimeChanges(onChange) {
       console.log("Status Supabase Realtime:", status);
     });
 
+  const ownedChannel = realtimeChannel;
   return () => {
-    if (realtimeChannel) {
-      supabase.removeChannel(realtimeChannel);
+    supabase.removeChannel(ownedChannel);
+    if (realtimeChannel === ownedChannel) {
       realtimeChannel = null;
     }
   };
 
   async function handleRealtimeChange(payload) {
-    console.log("Atualização recebida via Supabase Realtime:", payload);
+    if (!currentSession()) return;
     await refreshOnlineDataFromSupabase();
-    onChange?.(payload);
+    if (currentSession()) onChange?.(payload);
   }
 }
 
@@ -272,6 +387,7 @@ function readList(key) {
 }
 
 function readValue(key, fallback) {
+  if (!canAccessAdminData()) return fallback;
   try {
     const stored = window.localStorage.getItem(key);
 
@@ -283,6 +399,7 @@ function readValue(key, fallback) {
 }
 
 function writeValue(key, value) {
+  if (!canAccessAdminData()) return;
   window.localStorage.setItem(key, JSON.stringify(value));
 }
 
@@ -459,12 +576,16 @@ function saveOnlineContracts(data) {
 }
 
 async function getSupabaseClient() {
+  const currentSession = captureAdminSession();
+  if (!canAccessAdminData()) throw new Error("Sessao administrativa encerrada.");
   const { supabase } = await import("./supabaseClient.js");
+  if (!currentSession()) throw new Error("Sessao administrativa encerrada.");
 
   return supabase;
 }
 
 async function syncClientsFromSupabase(localClients = [], mutationVersion = clientsMutationVersion, forceReplace = false) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase
@@ -481,6 +602,7 @@ async function syncClientsFromSupabase(localClients = [], mutationVersion = clie
       return;
     }
 
+    if (!currentSession()) return;
     const clients = sanitizeList(data.map(mapClientFromSupabase), "clientes");
     hasLoadedClientsFromSupabase = true;
 
@@ -500,21 +622,23 @@ async function syncClientsFromSupabase(localClients = [], mutationVersion = clie
 }
 
 async function syncClientsToSupabase(clients) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
+    if (!currentSession()) return;
     const normalizedClients = Array.isArray(clients)
       ? clients.map(mapClientToSupabase)
       : [];
 
     if (normalizedClients.length) {
-      console.log("ENVIANDO CLIENTE:", normalizedClients);
+      if (!currentSession()) return;
 
       const { data, error } = await supabase
         .from("clients")
         .upsert(normalizedClients, { onConflict: "id" })
         .select("id,name,phone,cpf_cnpj,address,city,notes,created_at");
 
-      console.log("RESPOSTA CLIENTE:", data);
+      if (!currentSession()) return;
 
       if (error) {
         console.error("ERRO CLIENTE:", error);
@@ -531,35 +655,8 @@ async function syncClientsToSupabase(clients) {
   }
 }
 
-async function deleteOnlineClient(clientId) {
-  try {
-    const supabase = await getSupabaseClient();
-    const { data, error } = await supabase
-      .from("clients")
-      .delete()
-      .eq("id", clientId)
-      .select("id");
-
-    if (error) {
-      console.error("Erro ao excluir cliente no Supabase:", {
-        clientId,
-        error,
-        message: error.message,
-        code: error.code,
-        details: error.details,
-        hint: error.hint,
-      });
-      return;
-    }
-
-    console.log("item removido do Supabase:", data);
-    console.log("sincronizacao concluida");
-  } catch (error) {
-    console.error("Erro ao conectar com Supabase para excluir cliente:", error);
-  }
-}
-
 async function syncReservationsFromSupabase(localReservations = [], mutationVersion = reservationsMutationVersion, forceReplace = false) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase
@@ -576,6 +673,7 @@ async function syncReservationsFromSupabase(localReservations = [], mutationVers
       return;
     }
 
+    if (!currentSession()) return;
     const reservations = sanitizeList(data.map(mapReservationFromSupabase), "reservas");
     hasLoadedReservationsFromSupabase = true;
 
@@ -595,8 +693,10 @@ async function syncReservationsFromSupabase(localReservations = [], mutationVers
 }
 
 async function syncReservationsToSupabase(reservations) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
+    if (!currentSession()) return;
     const normalizedReservations = Array.isArray(reservations)
       ? reservations.map(mapReservationToSupabase)
       : [];
@@ -610,6 +710,7 @@ async function syncReservationsToSupabase(reservations) {
       return;
     }
 
+    if (!currentSession()) return;
     const currentIds = new Set(normalizedReservations.map((reservation) => reservation.id));
     const idsToDelete = (existingReservations || [])
       .map((reservation) => reservation.id)
@@ -630,6 +731,7 @@ async function syncReservationsToSupabase(reservations) {
     console.log("item removido do Supabase:", idsToDelete);
 
     if (normalizedReservations.length) {
+      if (!currentSession()) return;
       const { error } = await supabase
         .from("reservations")
         .upsert(normalizedReservations, { onConflict: "id" });
@@ -649,6 +751,7 @@ async function syncReservationsToSupabase(reservations) {
 }
 
 async function syncFinanceFromSupabase(localFinance = emptyFinance, mutationVersion = financeMutationVersion, forceReplace = false) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase
@@ -665,6 +768,7 @@ async function syncFinanceFromSupabase(localFinance = emptyFinance, mutationVers
       return;
     }
 
+    if (!currentSession()) return;
     const finance = sanitizeFinance(mapFinanceFromSupabase(data));
     const hasRemoteData = hasFinanceItems(finance);
     const hasLocalData = hasFinanceItems(localFinance);
@@ -687,8 +791,10 @@ async function syncFinanceFromSupabase(localFinance = emptyFinance, mutationVers
 }
 
 async function syncFinanceToSupabase(finance) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
+    if (!currentSession()) return;
     const entries = mapFinanceToSupabase(finance);
 
     const { data: existingEntries, error: listError } = await supabase
@@ -700,6 +806,7 @@ async function syncFinanceToSupabase(finance) {
       return;
     }
 
+    if (!currentSession()) return;
     const currentIds = new Set(entries.map((entry) => entry.id));
     const idsToDelete = (existingEntries || [])
       .map((entry) => entry.id)
@@ -720,6 +827,7 @@ async function syncFinanceToSupabase(finance) {
     console.log("item removido do Supabase:", idsToDelete);
 
     if (entries.length) {
+      if (!currentSession()) return;
       const { error } = await supabase
         .from("finance_entries")
         .upsert(entries, { onConflict: "id" });
@@ -739,6 +847,7 @@ async function syncFinanceToSupabase(finance) {
 }
 
 async function syncContractsFromSupabase(localContracts = [], mutationVersion = contractsMutationVersion, forceReplace = false) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase
@@ -755,6 +864,7 @@ async function syncContractsFromSupabase(localContracts = [], mutationVersion = 
       return;
     }
 
+    if (!currentSession()) return;
     const remoteContracts = sanitizeList(data.map(mapContractFromSupabase), "contratos");
     const contracts = mergeContractsPreservingHistory(remoteContracts, localContracts);
     hasLoadedContractsFromSupabase = true;
@@ -798,8 +908,10 @@ function mergeContractsPreservingHistory(remoteContracts, localContracts) {
 }
 
 async function syncContractsToSupabase(contracts) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
+    if (!currentSession()) return;
     const normalizedContracts = Array.isArray(contracts)
       ? contracts.map(mapContractToSupabase)
       : [];
@@ -843,6 +955,7 @@ async function deleteOnlineContract(contractId) {
 }
 
 async function findOnlineContractByToken(token) {
+  const currentSession = captureAdminSession();
   try {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase
@@ -860,6 +973,7 @@ async function findOnlineContractByToken(token) {
       return null;
     }
 
+    if (!currentSession()) return null;
     const contract = mapContractFromSupabase(data);
     storeContractLocally(contract);
 

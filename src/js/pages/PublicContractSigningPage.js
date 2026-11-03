@@ -3,9 +3,12 @@
   findGeneratedContractByTokenAsync,
   updateGeneratedContractByTokenConfirmed,
 } from "./generatedContractsStore.js";
+import { publicContractConfig } from "../config/publicContractConfig.js";
+import { readPublicContract, signPublicContract } from "../../services/publicContractService.js";
 
 export function createPublicContractSigningPage(token) {
-  let contract = findGeneratedContractByToken(token);
+  const securePublic = publicContractConfig.enabled;
+  let contract = securePublic ? null : findGeneratedContractByToken(token);
   let isLoading = !contract;
 
   const page = document.createElement("main");
@@ -66,6 +69,7 @@ export function createPublicContractSigningPage(token) {
     const confirmButton = document.createElement("button");
     let isDrawing = false;
     let hasSignature = false;
+    let submitting = false;
 
     form.className = "public-sign-form";
 
@@ -92,6 +96,7 @@ export function createPublicContractSigningPage(token) {
     confirmButton.type = "button";
     confirmButton.textContent = "Confirmar assinatura";
     confirmButton.addEventListener("click", async () => {
+      if (submitting) return;
       if (!hasSignature) {
         showError("Faça a assinatura antes de confirmar.");
         return;
@@ -102,41 +107,52 @@ export function createPublicContractSigningPage(token) {
         return;
       }
 
-      const signedAt = new Date().toISOString();
-      const evidence = await captureSignatureEvidence(token, signedAt);
+      submitting = true;
+      confirmButton.disabled = true;
+      try {
+        const signedAt = new Date().toISOString();
+        const evidence = await captureSignatureEvidence(token, signedAt, securePublic);
 
-      const saveResult = await updateGeneratedContractByTokenConfirmed(token, (currentContract) => {
-        const clientSignature = canvas.toDataURL("image/png");
-        const signedContract = {
-          ...currentContract,
-          clientSignature,
-          signedAt,
-          signerIp: evidence.signerIp,
-          signerUserAgent: evidence.signerUserAgent,
-          signerTimezone: evidence.signerTimezone,
-          signerLanguage: evidence.signerLanguage,
-          signerPlatform: evidence.signerPlatform,
-          signatureToken: evidence.signatureToken,
-          status: "assinado",
-        };
+        const saveResult = securePublic
+          ? await signPublicContract(token, canvas.toDataURL("image/png"), contract.contentHash, evidence)
+          : await updateGeneratedContractByTokenConfirmed(token, (currentContract) => {
+            const clientSignature = canvas.toDataURL("image/png");
+            const signedContract = {
+              ...currentContract,
+              clientSignature,
+              signedAt,
+              signerIp: evidence.signerIp,
+              signerUserAgent: evidence.signerUserAgent,
+              signerTimezone: evidence.signerTimezone,
+              signerLanguage: evidence.signerLanguage,
+              signerPlatform: evidence.signerPlatform,
+              signatureToken: evidence.signatureToken,
+              status: "assinado",
+            };
 
-        return {
-          ...signedContract,
-          content: getContractDisplayContent(signedContract),
-          contractText: getContractDisplayContent(signedContract),
-        };
-      });
+            return {
+              ...signedContract,
+              content: getContractDisplayContent(signedContract),
+              contractText: getContractDisplayContent(signedContract),
+            };
+          });
 
-      if (!saveResult.ok) {
-        showError("Não foi possível salvar a assinatura no banco online. Verifique a conexão e tente novamente.");
-        return;
+        if (!saveResult.ok) {
+          showError("Não foi possível salvar a assinatura no banco online. Verifique a conexão e tente novamente.");
+          return;
+        }
+
+        contract = saveResult.contract;
+        panel.replaceChildren(
+          createMessage("Contrato assinado com sucesso."),
+          createMessage("Registro técnico da assinatura salvo com data, hora e identificação do dispositivo."),
+        );
+      } catch {
+        showError("Nao foi possivel confirmar a assinatura. Tente novamente.");
+      } finally {
+        submitting = false;
+        confirmButton.disabled = false;
       }
-
-      contract = saveResult.contract;
-      panel.replaceChildren(
-        createMessage("Contrato assinado com sucesso."),
-        createMessage("Registro técnico da assinatura salvo com data, hora e identificação do dispositivo."),
-      );
     });
 
     canvas.addEventListener("pointerdown", (event) => {
@@ -202,7 +218,13 @@ export function createPublicContractSigningPage(token) {
   }
 
   async function loadContract() {
-    contract = await findGeneratedContractByTokenAsync(token);
+    try {
+      contract = securePublic ? await readPublicContract(token) : await findGeneratedContractByTokenAsync(token);
+    } catch {
+      isLoading = false;
+      panel.replaceChildren(createMessage("Nao foi possivel carregar o contrato. Confira a conexao e tente novamente."));
+      return;
+    }
     isLoading = false;
     render();
   }
@@ -249,10 +271,10 @@ function getContractDisplayContent(contract) {
     .replaceAll("Data da assinatura pendente", signedDate || "Data da assinatura pendente");
 }
 
-async function captureSignatureEvidence(token, signedAt) {
+async function captureSignatureEvidence(token, signedAt, securePublic = false) {
   return {
     signedAt,
-    signerIp: await captureSignerIp(),
+    signerIp: securePublic ? "" : await captureSignerIp(),
     signerUserAgent: navigator.userAgent || "Não informado",
     signerTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Não informado",
     signerLanguage: navigator.language || "Não informado",

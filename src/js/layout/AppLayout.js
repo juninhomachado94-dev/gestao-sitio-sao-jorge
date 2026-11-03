@@ -1,7 +1,8 @@
 import { navigationItems } from "../data/navigation.js";
 import { pageRegistry } from "../pages/pageRegistry.js";
 import { refreshOnlineData, subscribeToRealtimeChanges } from "../../services/dataService.js";
-import { startMessageAutomationScheduler } from "../../services/messageAutomationService.js";
+import { startMessageAutomationScheduler, stopMessageAutomationScheduler } from "../../services/messageAutomationService.js";
+import { registerAdminCleanup } from "../../services/adminSessionScope.js";
 import { subscribeToMoneyPrivacyChange } from "../../services/privacyService.js";
 import { createHeader } from "./Header.js";
 import { createSidebar } from "./Sidebar.js";
@@ -11,12 +12,16 @@ export function createAppLayout({ onLogout } = {}) {
   const content = document.createElement("main");
   const currentPage = getInitialPage();
   let activePageId = currentPage;
+  let disposed = false;
+  let unsubscribeRealtime = () => {};
+  let unsubscribePrivacy = () => {};
 
   shell.className = "app-shell";
   content.className = "content";
   content.id = "main-content";
 
   const renderPage = (pageId) => {
+    if (disposed) return;
     const resolvedPageId = Object.hasOwn(pageRegistry, pageId) ? pageId : "dashboard";
     const page = pageRegistry[resolvedPageId];
 
@@ -63,15 +68,31 @@ export function createAppLayout({ onLogout } = {}) {
       console.error("Não foi possível atualizar os dados online:", error);
     });
   startMessageAutomationScheduler();
-  subscribeToMoneyPrivacyChange(() => {
+  unsubscribePrivacy = subscribeToMoneyPrivacyChange(() => {
     renderPage(activePageId);
   });
   subscribeToRealtimeChanges(() => {
     renderPage(activePageId);
+  }).then((unsubscribe) => {
+    if (disposed) unsubscribe();
+    else unsubscribeRealtime = unsubscribe;
   }).catch((error) => {
     console.error("Não foi possível iniciar o Supabase Realtime:", error);
   });
 
+  const unregister = registerAdminCleanup(dispose);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    unregister();
+    unsubscribePrivacy();
+    unsubscribeRealtime();
+    stopMessageAutomationScheduler();
+    window.removeEventListener("hashchange", redirectLegacyBudgetLink);
+    window.removeEventListener("popstate", redirectLegacyBudgetLink);
+    content.replaceChildren();
+  }
+  shell.dispose = dispose;
   return shell;
 }
 
