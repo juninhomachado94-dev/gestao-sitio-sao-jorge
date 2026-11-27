@@ -204,13 +204,69 @@ export function getFinance() {
   };
 }
 
-export function saveFinance(data) {
-  if (useOnlineDatabase) {
-    saveOnlineFinance(data);
-    return;
-  }
+export function saveFinance() {
+  throw new Error("Gravação financeira por lista bloqueada. Utilize uma operação individual confirmada.");
+}
 
-  writeValue(FINANCE_STORAGE_KEY, sanitizeFinance(data));
+export async function mutateFinanceEntry(action, section, item, expected, operationId) {
+  const currentSession = captureAdminSession();
+  const type = { revenues: "receita", fixedExpenses: "gasto_fixo", variableExpenses: "gasto_variavel" }[section];
+  if (!type || !item?.id || !operationId || !["create", "update", "delete"].includes(action)) {
+    return { ok: false, error: new Error("Operação financeira inválida.") };
+  }
+  const baseline = expected?.serverSnapshot;
+  if (action !== "create" && (!baseline || baseline.id !== item.id)) {
+    return { ok: false, error: new Error("Recarregue os dados online antes de alterar este lançamento.") };
+  }
+  let entry = { id: item.id };
+  if (action !== "delete") {
+    entry = baseline ? { ...baseline } : mapFinanceEntryToSupabase(item, type);
+    entry.description = item.description;
+    entry.amount = Number(item.value ?? item.amount);
+    entry.status = item.status;
+    if (section === "revenues") {
+      entry.payment_date = item.date || null;
+      entry.payment_method = item.paymentMethod;
+      if (!baseline || item.reference !== expected.reference) entry.client_name = item.reference || "";
+    } else {
+      entry.category = item.category || "";
+      if (section === "fixedExpenses") entry.due_date = item.dueDate || null;
+      else {
+        entry.payment_date = item.date || null;
+        if (!entry.reservation_id) entry.origin = item.linkedToReservation === "sim" ? "reserva" : "manual";
+      }
+    }
+  }
+  try {
+    const supabase = await getSupabaseClient();
+    const session = await supabase.auth.getSession();
+    if (!currentSession() || session.error || !session.data?.session) throw new Error("Entre com uma sessão online válida.");
+    financeMutationVersion += 1;
+    const { data, error } = await supabase.rpc("mutate_finance_entry", {
+      p_operation_id: operationId, p_action: action, p_entry: entry, p_expected: baseline || null,
+    });
+    if (error) throw error;
+    if (!currentSession()) throw new Error("Sessão encerrada. Confira o resultado online antes de repetir.");
+    if (data?.ok !== true || data.operation_id !== operationId || data.entry_id !== item.id || data.action !== action
+      || (action === "delete" ? data.entry !== null : data.entry?.id !== item.id)) {
+      throw new Error("Resposta financeira não confirmada. Confira o resultado online antes de repetir.");
+    }
+    financeMutationVersion += 1;
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(FINANCE_STORAGE_KEY) || JSON.stringify(emptyFinance));
+      if (!raw || Object.keys(emptyFinance).some(key => !Array.isArray(raw[key]))) throw new Error("Cache inválido.");
+      const linked = data.entry ? mapFinanceFromSupabase([data.entry]) : emptyFinance;
+      const next = Object.fromEntries(Object.keys(emptyFinance).map(key => [key, [
+        ...raw[key].filter(value => value.id !== item.id), ...linked[key],
+      ]]));
+      writeValue(FINANCE_STORAGE_KEY, next);
+      return { ok: true, finance: next };
+    } catch {
+      return { ok: false, serverConfirmed: true, error: new Error("Operação confirmada, mas o cache não foi atualizado. Recarregue os dados; não limpe o armazenamento.") };
+    }
+  } catch (error) {
+    return { ok: false, error: new Error(error?.message || "Não foi possível confirmar a gravação. Confira a conexão e repita a mesma operação.") };
+  }
 }
 
 export function getContracts() {
@@ -539,20 +595,6 @@ function getOnlineFinance() {
   return localFinance;
 }
 
-function saveOnlineFinance(data) {
-  const finance = sanitizeFinance(normalizeFinance(data));
-  const previousLocalFinance = sanitizeFinance(normalizeFinance(readValue(FINANCE_STORAGE_KEY, emptyFinance)));
-
-  financeMutationVersion += 1;
-  writeValue(FINANCE_STORAGE_KEY, finance);
-
-  if (!hasFinanceItems(finance) && !hasFinanceItems(previousLocalFinance) && !hasLoadedFinanceFromSupabase) {
-    return;
-  }
-
-  syncFinanceToSupabase(finance);
-}
-
 function getOnlineContracts() {
   const localContracts = sanitizeList(readList(CONTRACTS_STORAGE_KEY), "contratos");
 
@@ -787,62 +829,6 @@ async function syncFinanceFromSupabase(localFinance = emptyFinance, mutationVers
   } catch (error) {
     console.error("Erro ao conectar com Supabase para buscar financeiro:", error);
     // Mantém o fallback em localStorage se o Supabase estiver indisponível.
-  }
-}
-
-async function syncFinanceToSupabase(finance) {
-  const currentSession = captureAdminSession();
-  try {
-    const supabase = await getSupabaseClient();
-    if (!currentSession()) return;
-    const entries = mapFinanceToSupabase(finance);
-
-    const { data: existingEntries, error: listError } = await supabase
-      .from("finance_entries")
-      .select("id");
-
-    if (listError) {
-      console.error("Erro ao listar financeiro no Supabase para limpeza:", listError);
-      return;
-    }
-
-    if (!currentSession()) return;
-    const currentIds = new Set(entries.map((entry) => entry.id));
-    const idsToDelete = (existingEntries || [])
-      .map((entry) => entry.id)
-      .filter((id) => id && !currentIds.has(id));
-
-    if (idsToDelete.length) {
-      const { error: deleteError } = await supabase
-        .from("finance_entries")
-        .delete()
-        .in("id", idsToDelete);
-
-      if (deleteError) {
-        console.error("Erro ao excluir financeiro no Supabase:", deleteError);
-        return;
-      }
-    }
-
-    console.log("item removido do Supabase:", idsToDelete);
-
-    if (entries.length) {
-      if (!currentSession()) return;
-      const { error } = await supabase
-        .from("finance_entries")
-        .upsert(entries, { onConflict: "id" });
-
-      if (error) {
-        console.error("Erro ao salvar financeiro no Supabase:", error);
-        return;
-      }
-    }
-
-    console.log("Itens salvos no Supabase:", entries.length);
-    console.log("sincronizacao concluida");
-  } catch (error) {
-    console.error("Erro ao conectar com Supabase para salvar financeiro:", error);
-    // Mantém os dados locais se o Supabase estiver indisponível.
   }
 }
 
@@ -1246,6 +1232,7 @@ function mapFinanceFromSupabase(entries = []) {
 
 function mapRevenueFromSupabase(entry) {
   return {
+    serverSnapshot: { ...entry },
     id: entry.id,
     type: entry.type ?? "receita",
     origin: entry.origin ?? "manual",
@@ -1265,6 +1252,7 @@ function mapRevenueFromSupabase(entry) {
 
 function mapFixedExpenseFromSupabase(entry) {
   return {
+    serverSnapshot: { ...entry },
     id: entry.id,
     type: entry.type ?? "gasto_fixo",
     origin: entry.origin ?? "manual",
@@ -1280,6 +1268,7 @@ function mapFixedExpenseFromSupabase(entry) {
 
 function mapVariableExpenseFromSupabase(entry) {
   return {
+    serverSnapshot: { ...entry },
     id: entry.id,
     type: entry.type ?? "gasto_variavel",
     origin: entry.origin ?? "manual",

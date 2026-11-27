@@ -1,5 +1,5 @@
 import { createStatusBadge, getStatusClass } from "../components/StatusBadge.js";
-import { getFinanceData, saveFinanceData } from "./financeStore.js";
+import { getFinanceData, saveFinanceEntry, deleteFinanceEntry } from "./financeStore.js";
 import { formatCurrency } from "../../services/privacyService.js";
 import {
   calculateFixedExpensesSummary,
@@ -125,6 +125,8 @@ export function createFinancePage() {
   let fixedAccounts = getFixedExpenses();
   let activeSection = "revenues";
   let editing = null;
+  let saving = false;
+  const pendingDeletes = new Map();
   let selectedMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
   let fixedAccountFilters = { status: "", category: "" };
 
@@ -139,6 +141,7 @@ export function createFinancePage() {
   });
 
   page.className = "finance-page";
+  page.hasPendingDraft = () => Boolean(editing || saving);
   page.setAttribute("aria-labelledby", "finance-title");
   page.append(headerHost, summaryHost, tabsHost, sectionHost, modal.element);
 
@@ -189,7 +192,8 @@ export function createFinancePage() {
   }
 
   function openCreateModal(sectionKey) {
-    editing = { sectionKey, itemId: null };
+    if (saving) return;
+    editing = { sectionKey, itemId: null, operationId: crypto.randomUUID(), draftId: crypto.randomUUID() };
     modal.open({
       title: financeSections[sectionKey].buttonLabel,
       sectionKey,
@@ -198,6 +202,7 @@ export function createFinancePage() {
   }
 
   function openEditModal(sectionKey, itemId) {
+    if (saving) return;
     const item = sectionKey === "recurringFixedExpenses"
       ? fixedAccounts.find((entry) => entry.id === itemId)
       : finance[sectionKey].find((entry) => entry.id === itemId);
@@ -206,7 +211,7 @@ export function createFinancePage() {
       return;
     }
 
-    editing = { sectionKey, itemId };
+    editing = { sectionKey, itemId, expected: structuredClone(item), operationId: crypto.randomUUID() };
     modal.open({
       title: `Editar ${financeSections[sectionKey].title.toLowerCase()}`,
       sectionKey,
@@ -215,11 +220,15 @@ export function createFinancePage() {
   }
 
   function closeModal() {
+    if (saving) return;
     editing = null;
     modal.close();
+    finance = getFinanceData();
+    render();
   }
 
-  function saveItem(formData) {
+  async function saveItem(formData) {
+    if (saving || !editing) return;
     const { sectionKey, itemId } = editing;
     const itemData = {
       ...formData,
@@ -241,31 +250,26 @@ export function createFinancePage() {
       return;
     }
 
-    if (itemId) {
-      setFinance({
-        ...finance,
-        [sectionKey]: finance[sectionKey].map((item) => (
-          item.id === itemId ? { ...item, ...itemData } : item
-        )),
-      });
-    } else {
-      setFinance({
-        ...finance,
-        [sectionKey]: [
-          {
-            id: `${sectionKey}-${Date.now()}`,
-            ...itemData,
-          },
-          ...finance[sectionKey],
-        ],
-      });
+    saving = true;
+    modal.setSaving(true);
+    try {
+      const item = { ...editing.expected, ...itemData, id: itemId || editing.draftId };
+      const result = await saveFinanceEntry(sectionKey, item, editing.expected, editing.operationId);
+      if (!result.ok) { modal.showError(result.error.message); return; }
+      finance = result.finance;
+      saving = false;
+      closeModal();
+      render();
+    } catch (error) {
+      modal.showError(error.message || "Não foi possível confirmar a gravação.");
+    } finally {
+      saving = false;
+      modal.setSaving(false);
     }
-
-    closeModal();
-    render();
   }
 
-  function deleteItem(sectionKey, itemId) {
+  async function deleteItem(sectionKey, itemId) {
+    if (saving) return;
     const shouldDelete = window.confirm(financeSections[sectionKey].confirmMessage);
 
     if (!shouldDelete) {
@@ -279,16 +283,20 @@ export function createFinancePage() {
       return;
     }
 
-    setFinance({
-      ...finance,
-      [sectionKey]: finance[sectionKey].filter((item) => item.id !== itemId),
-    });
-    render();
-  }
-
-  function setFinance(nextFinance) {
-    finance = nextFinance;
-    saveFinanceData(finance);
+    const item = finance[sectionKey].find(value => value.id === itemId);
+    if (!item) return;
+    if (!pendingDeletes.has(itemId)) pendingDeletes.set(itemId, { item: structuredClone(item), operationId: crypto.randomUUID() });
+    const pending = pendingDeletes.get(itemId);
+    saving = true;
+    try {
+      const result = await deleteFinanceEntry(sectionKey, pending.item, pending.operationId);
+      if (!result.ok) { window.alert(result.error.message); return; }
+      finance = result.finance;
+      pendingDeletes.delete(itemId);
+      render();
+    } catch (error) {
+      window.alert(error.message || "Não foi possível confirmar a exclusão individual.");
+    } finally { saving = false; }
   }
 
   async function markAsPaid(sectionKey, itemId) {
@@ -307,11 +315,11 @@ export function createFinancePage() {
       nextExpense,
       ...fixedAccounts.map((item) => (item.id === itemId ? paidExpense : item)),
     ].filter(Boolean);
-    syncPaidFixedAccountToFinance(paidExpense);
+    await syncPaidFixedAccountToFinance(paidExpense);
     render();
   }
 
-  function syncPaidFixedAccountToFinance(account) {
+  async function syncPaidFixedAccountToFinance(account) {
     const entryId = `fixed-expense-${account.id}`;
     const exists = finance.fixedExpenses.some((item) => item.id === entryId);
     const financeEntry = {
@@ -325,12 +333,10 @@ export function createFinancePage() {
       fixedExpenseId: account.id,
     };
 
-    setFinance({
-      ...finance,
-      fixedExpenses: exists
-        ? finance.fixedExpenses.map((item) => (item.id === entryId ? { ...item, ...financeEntry } : item))
-        : [financeEntry, ...finance.fixedExpenses],
-    });
+    const expected = exists ? finance.fixedExpenses.find(item => item.id === entryId) : null;
+    const result = await saveFinanceEntry("fixedExpenses", { ...expected, ...financeEntry }, expected, crypto.randomUUID());
+    if (!result.ok) { window.alert(result.error.message); return; }
+    finance = result.finance;
   }
 }
 
@@ -594,6 +600,9 @@ function createFinanceModal({ onSubmit, onClose }) {
   const actions = document.createElement("div");
   const cancelButton = document.createElement("button");
   const submitButton = document.createElement("button");
+  const error = document.createElement("p");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
   let currentFields = {};
 
   overlay.className = "finance-modal";
@@ -646,6 +655,7 @@ function createFinanceModal({ onSubmit, onClose }) {
   return {
     element: overlay,
     open({ title: nextTitle, sectionKey, item }) {
+      error.hidden = true;
       currentFields = {};
       title.textContent = nextTitle;
       form.replaceChildren();
@@ -657,13 +667,19 @@ function createFinanceModal({ onSubmit, onClose }) {
         form.append(field.wrapper);
       });
 
-      form.append(actions);
+      form.append(error, actions);
       overlay.hidden = false;
       Object.values(currentFields)[0]?.input.focus();
     },
     close() {
       overlay.hidden = true;
       form.reset();
+    },
+    showError(message) { error.textContent = message; error.hidden = false; },
+    setSaving(value) {
+      form.querySelectorAll("input, select, button").forEach(control => { control.disabled = value; });
+      closeButton.disabled = value;
+      submitButton.textContent = value ? "Salvando..." : "Salvar";
     },
   };
 }

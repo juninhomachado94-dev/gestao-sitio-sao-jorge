@@ -1,4 +1,4 @@
-import { getFinance, saveFinance } from "../../services/dataService.js";
+import { getFinance, saveFinance, mutateFinanceEntry } from "../../services/dataService.js";
 
 export function getFinanceData() {
   const storedFinance = readStoredFinance();
@@ -19,6 +19,14 @@ export function saveFinanceData(finance) {
   saveFinance(finance);
 }
 
+export function saveFinanceEntry(section, item, expected, operationId) {
+  return mutateFinanceEntry(expected ? "update" : "create", section, item, expected, operationId);
+}
+
+export function deleteFinanceEntry(section, item, operationId) {
+  return mutateFinanceEntry("delete", section, item, item, operationId);
+}
+
 export function syncReservationRevenues(reservation, client) {
   const finance = getFinanceData();
   const manualRevenues = finance.revenues.filter((revenue) => (
@@ -37,13 +45,9 @@ export function syncReservationRevenues(reservation, client) {
 
 export function removeReservationRevenues(reservationId) {
   const finance = getFinanceData();
-
-  saveFinanceData({
-    ...finance,
-    revenues: finance.revenues.filter((revenue) => (
-      revenue.origin !== "reserva" || revenue.reservationId !== reservationId
-    )),
-  });
+  if (finance.revenues.some(revenue => revenue.reservationId === reservationId)) {
+    throw new Error("A reserva possui histórico financeiro. Nenhum lançamento foi excluído.");
+  }
 }
 
 function createReservationRevenues(reservation, client) {

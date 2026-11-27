@@ -28,7 +28,8 @@ BEGIN
     ('finance_entries','client_id','text'),('finance_entries','client_name','text'),
     ('finance_entries','type','text'),('finance_entries','origin','text'),('finance_entries','description','text'),
     ('finance_entries','amount','numeric'),('finance_entries','status','text'),
-    ('finance_entries','payment_method','text'),('finance_entries','payment_date','date')
+    ('finance_entries','payment_method','text'),('finance_entries','payment_date','date'),
+    ('finance_entries','notes','text')
   ) AS required(table_name,column_name,type_name) LOOP
     SELECT a.atttypid,a.atttypmod INTO actual_type,max_length FROM pg_attribute a
       WHERE a.attrelid=to_regclass('public.'||item.table_name) AND a.attname=item.column_name
@@ -39,7 +40,7 @@ BEGIN
     END IF;
     IF item.table_name='finance_entries' AND item.column_name='id'
       AND actual_type='varchar'::regtype AND max_length<>-1
-      AND max_length-4<length('receita-reserva-00000000-0000-4000-8000-000000000000-restante') THEN
+      AND max_length-4<length('receita-reserva-00000000-0000-4000-8000-000000000000-pagamento-'||repeat('0',32)) THEN
       RAISE EXCEPTION 'Financial ID is too short for deterministic identifiers.';
     END IF;
   END LOOP;
@@ -64,7 +65,7 @@ END $$;
 
 CREATE FUNCTION public.save_reservation_transaction(
   p_reservation jsonb, p_expected_reservation jsonb DEFAULT NULL
-) RETURNS jsonb LANGUAGE plpgsql SECURITY INVOKER
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, public AS $$
 DECLARE
   requested public.reservations%ROWTYPE;
@@ -80,6 +81,7 @@ DECLARE
   revenue_count integer := 0;
   pending_id text;
   desired_remaining numeric;
+  additional_received numeric := 0;
   input_snapshot jsonb;
   saved_snapshot jsonb;
   expected_snapshot jsonb;
@@ -147,21 +149,28 @@ BEGIN
   END LOOP;
   IF is_new AND revenue_count<>0 THEN RAISE EXCEPTION 'Existem lancamentos para este identificador. Revisao manual necessaria.'; END IF;
   IF NOT is_new THEN
-    IF revenue_count=0 OR previous.total_value IS DISTINCT FROM paid+pending OR previous.remaining_value IS DISTINCT FROM pending THEN
+    IF revenue_count=0 OR previous.total_value IS DISTINCT FROM paid+pending OR previous.remaining_value IS DISTINCT FROM pending
+      OR previous.deposit_value IS DISTINCT FROM paid THEN
       RAISE EXCEPTION 'Valores financeiros anteriores divergentes. Nenhuma correcao automatica foi feita.';
     END IF;
-    IF requested.client_id IS DISTINCT FROM previous.client_id OR requested.deposit_value IS DISTINCT FROM previous.deposit_value
-      OR requested.payment_status IS DISTINCT FROM previous.payment_status OR requested.payment_method IS DISTINCT FROM previous.payment_method THEN
-      RAISE EXCEPTION 'Cliente, sinal e pagamento possuem historico. Use uma revisao financeira separada.';
+    IF requested.client_id IS DISTINCT FROM previous.client_id OR requested.payment_method IS DISTINCT FROM previous.payment_method THEN
+      RAISE EXCEPTION 'Cliente e forma de pagamento possuem historico. Use uma revisao financeira separada.';
     END IF;
-    IF requested.total_value<paid THEN RAISE EXCEPTION 'Total inferior aos pagamentos ja confirmados.'; END IF;
-    desired_remaining:=requested.total_value-paid;
+    IF requested.deposit_value<paid THEN
+      RAISE EXCEPTION 'Recebido acumulado inferior aos pagamentos ja confirmados. Nenhum recebimento foi alterado.';
+    END IF;
+    additional_received:=requested.deposit_value-paid;
+    desired_remaining:=requested.total_value-requested.deposit_value;
     IF requested.remaining_value IS DISTINCT FROM desired_remaining THEN RAISE EXCEPTION 'Saldo solicitado diverge dos recebimentos confirmados.'; END IF;
     IF (requested.payment_status='Pago completo' AND desired_remaining<>0)
-      OR (requested.payment_status='Sinal pago' AND (paid<=0 OR desired_remaining=0))
-      OR (requested.payment_status='Pendente' AND paid<>0)
+      OR (requested.payment_status='Sinal pago' AND (requested.deposit_value<=0 OR desired_remaining=0))
+      OR (requested.payment_status='Pendente' AND requested.deposit_value<>0)
       OR requested.payment_status IS NULL OR requested.payment_status NOT IN ('Pendente','Sinal pago','Pago completo') THEN
       RAISE EXCEPTION 'Status de pagamento nao corresponde ao historico confirmado.';
+    END IF;
+    IF additional_received>0 AND (pending_count<>1 OR is_retry OR additional_received>pending
+      OR requested.total_value IS DISTINCT FROM previous.total_value) THEN
+      RAISE EXCEPTION 'Baixa exige pendencia unica, total inalterado e saldo suficiente. Confira os lancamentos.';
     END IF;
     IF desired_remaining<>pending THEN
       IF pending_count<>1 OR is_retry THEN RAISE EXCEPTION 'Lancamentos pendentes ambiguos. Revisao financeira separada necessaria.'; END IF;
@@ -169,6 +178,17 @@ BEGIN
       UPDATE public.finance_entries SET amount=desired_remaining
         WHERE id::text=pending_id AND reservation_id=requested.id AND lower(status)='pendente' AND amount>0;
       IF NOT FOUND THEN RAISE EXCEPTION 'Lancamento pendente nao atualizado. Operacao revertida.'; END IF;
+    END IF;
+    IF additional_received>0 THEN
+      -- Append only the new receipt; prior receipts and the pending row ID survive.
+      INSERT INTO public.finance_entries(id,reservation_id,client_id,client_name,type,origin,description,
+        amount,status,payment_method,payment_date,notes)
+      VALUES('receita-reserva-'||requested.id||'-pagamento-'||md5(input_snapshot::text),requested.id,
+        previous.client_id,requested.client_name,'receita','reserva','Sinal - Recebimento adicional - Reserva '||requested.client_name,
+        additional_received,'recebido',requested.payment_method,
+        (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date,
+        jsonb_build_object('operation','reservation_payment','actor_uid',auth.uid(),
+          'previous_received',paid,'received_total',requested.deposit_value)::text);
     END IF;
   ELSE
     IF requested.remaining_value<>requested.total_value-requested.deposit_value OR requested.payment_status IS NULL OR NOT (
@@ -202,7 +222,8 @@ BEGIN
   ELSIF NOT is_retry THEN
     UPDATE public.reservations SET client_name=requested.client_name,start_date=requested.start_date,start_time=requested.start_time,
       end_date=requested.end_date,end_time=requested.end_time,event_type=requested.event_type,total_value=requested.total_value,
-      remaining_value=requested.remaining_value,reservation_status=requested.reservation_status,notes=requested.notes WHERE id=requested.id;
+      deposit_value=requested.deposit_value,remaining_value=requested.remaining_value,payment_status=requested.payment_status,
+      reservation_status=requested.reservation_status,notes=requested.notes WHERE id=requested.id;
     IF NOT FOUND THEN RAISE EXCEPTION 'Reserva nao atualizada. Operacao revertida.'; END IF;
   END IF;
   RETURN jsonb_build_object('ok',true,'reservation',(SELECT to_jsonb(r) FROM public.reservations r WHERE r.id=requested.id),

@@ -291,8 +291,13 @@ export function createReservationsPage() {
       return;
     }
 
+    try {
+      removeReservationRevenues(reservationId);
+    } catch (error) {
+      window.alert(error.message);
+      return;
+    }
     reservations = reservations.filter((reservation) => reservation.id !== reservationId);
-    removeReservationRevenues(reservationId);
     saveStoredReservations(reservations);
     renderReservations();
   }
@@ -1277,8 +1282,8 @@ function createReservationModal({ clients, onSubmit, onClose }) {
   fields.remainingValue.input.readOnly = true;
   fields.remainingValue.input.tabIndex = -1;
 
-  fields.totalValue.input.addEventListener("input", updateRemainingValue);
-  fields.depositValue.input.addEventListener("input", updateRemainingValue);
+  fields.totalValue.input.addEventListener("input", () => updateRemainingValue(true));
+  fields.depositValue.input.addEventListener("input", () => updateRemainingValue(true));
 
   error.className = "reservation-form__error";
   error.hidden = true;
@@ -1346,10 +1351,15 @@ function createReservationModal({ clients, onSubmit, onClose }) {
     },
   };
 
-  function updateRemainingValue() {
+  function updateRemainingValue(updatePaymentStatus = false) {
     const totalValue = Number(fields.totalValue.input.value || 0);
     const depositValue = Number(fields.depositValue.input.value || 0);
     fields.remainingValue.input.value = calculateRemaining(totalValue, depositValue).toFixed(2);
+    if (updatePaymentStatus) {
+      fields.paymentStatus.input.value = depositValue <= 0
+        ? "Pendente"
+        : depositValue >= totalValue ? "Pago completo" : "Sinal pago";
+    }
   }
 }
 

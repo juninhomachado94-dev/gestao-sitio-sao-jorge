@@ -57,13 +57,17 @@ export function createAppLayout({ onLogout } = {}) {
   );
 
   renderPage(currentPage);
+  const refreshVisiblePage = () => {
+    if (content.firstElementChild?.hasPendingDraft?.()) return;
+    renderPage(activePageId);
+  };
   const redirectLegacyBudgetLink = () => {
     if (normalizeLegacyBudgetLocation()) renderPage("dashboard");
   };
   window.addEventListener("hashchange", redirectLegacyBudgetLink);
   window.addEventListener("popstate", redirectLegacyBudgetLink);
   refreshOnlineData()
-    .then(() => renderPage(activePageId))
+    .then(refreshVisiblePage)
     .catch((error) => {
       console.error("Não foi possível atualizar os dados online:", error);
     });
@@ -72,7 +76,7 @@ export function createAppLayout({ onLogout } = {}) {
     renderPage(activePageId);
   });
   subscribeToRealtimeChanges(() => {
-    renderPage(activePageId);
+    refreshVisiblePage();
   }).then((unsubscribe) => {
     if (disposed) unsubscribe();
     else unsubscribeRealtime = unsubscribe;

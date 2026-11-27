@@ -172,8 +172,9 @@ export function createSettingsPage() {
         fillFields(fields, settings);
         showFeedback(feedback, "Backup importado com sucesso.");
         window.location.reload();
-      } catch {
-        showFeedback(feedback, "Arquivo de backup inválido");
+      } catch (error) {
+        showFeedback(feedback, error?.message?.startsWith("Gravação financeira por lista bloqueada")
+          ? error.message : "Arquivo de backup inválido");
       }
     };
 
@@ -703,9 +704,10 @@ function downloadBackup(backup) {
 }
 
 async function applyBackupData(backup) {
+  // Fail before any other writes: list-based financial restoration is unsafe.
+  saveFinance(backup.financeiro);
   saveClients(backup.clientes);
   saveReservations(backup.reservas);
-  saveFinance(backup.financeiro);
   saveContracts(backup.contratosGerados);
   saveSettings(backup.configuracoes);
   await saveContractTemplatesBackup(backup.modelosContrato);
