@@ -566,16 +566,20 @@ export function createContractsPage() {
     render();
   }
 
-  function deleteGeneratedContract(contractId) {
+  async function deleteGeneratedContract(contractId) {
     const shouldDelete = window.confirm("Tem certeza que deseja excluir este contrato gerado?");
 
     if (!shouldDelete) {
       return;
     }
 
-    generatedContracts = generatedContracts.filter((contract) => contract.id !== contractId);
-    deleteStoredContract(contractId);
-    render();
+    try {
+      await deleteStoredContract(contractId);
+      generatedContracts = generatedContracts.filter((contract) => contract.id !== contractId);
+      render();
+    } catch (error) {
+      window.alert(error?.message || "Exclusão de contrato não confirmada.");
+    }
   }
 
   async function setDefaultTemplate(templateId) {

@@ -184,7 +184,7 @@ export function createSettingsPage() {
 
   async function clearAllData() {
     const shouldClear = window.confirm(
-      "Isso irá apagar TODOS os dados do sistema (clientes, reservas, financeiro e contratos). Deseja continuar?",
+      "Apagar os cadastros sem histórico protegido? Se houver vínculos protegidos, a limpeza inteira será cancelada. A auditoria será mantida.",
     );
 
     if (!shouldClear) {
@@ -202,7 +202,7 @@ export function createSettingsPage() {
       window.location.reload();
     } catch (error) {
       console.error("Erro ao limpar todos os dados:", error);
-      showFeedback(feedback, "Não foi possível apagar todos os dados. Verifique a conexão com o Supabase.");
+      showFeedback(feedback, error?.message || "Limpeza não confirmada. Confira os dados online.");
     }
   }
 

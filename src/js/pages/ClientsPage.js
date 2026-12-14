@@ -221,7 +221,7 @@ export function createClientsPage() {
         window.alert(`${summary}\n\nExclusão bloqueada: há histórico, vínculos ou dados que precisam de revisão. Nenhum registro foi excluído.`);
         return;
       }
-      if (!window.confirm(`${summary}\n\nExcluir definitivamente este cliente${s.total ? ` e as ${s.total} reservas vinculadas` : ""}? Esta ação exige confirmação e será revalidada pelo servidor.`)) return;
+      if (!window.confirm(`${summary}\n\nExcluir definitivamente o cliente ${clients.find(item => item.id === clientId)?.name || clientId}? Esta ação exige confirmação e será revalidada pelo servidor.`)) return;
       const result = await deleteStoredClient(clientId, preview);
       if (!result.ok) {
         window.alert(result.error?.message || "Exclusão não confirmada. Cliente mantido na tela.");

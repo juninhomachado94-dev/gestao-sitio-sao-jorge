@@ -1,6 +1,5 @@
 import { createStatusBadge } from "../components/StatusBadge.js";
-import { removeReservationRevenues } from "./financeStore.js";
-import { getClients, getReservations, saveReservations, saveReservationTransaction } from "../../services/dataService.js";
+import { getClients, getReservations, inspectReservationDeletion, confirmReservationDeletion, saveReservationTransaction } from "../../services/dataService.js";
 import { formatCurrency } from "../../services/privacyService.js";
 import { getCurrentAuthUser } from "../../services/authService.js";
 import { filterValidReservations, getDisplayClientName } from "../../services/recordIntegrityService.js";
@@ -57,6 +56,7 @@ export function createReservationsPage() {
   let pendingReservationId = null;
   let expectedReservation = null;
   let isSaving = false;
+  let deletingReservation = false;
   let currentPage = 1;
 
   const page = document.createElement("section");
@@ -284,22 +284,36 @@ export function createReservationsPage() {
     renderReservations();
   }
 
-  function deleteReservation(reservationId) {
-    const shouldDelete = window.confirm("Tem certeza que deseja excluir esta reserva?");
-
-    if (!shouldDelete) {
-      return;
-    }
-
+  async function deleteReservation(reservationId) {
+    if (deletingReservation || isSaving) return;
+    deletingReservation = true;
+    saveFeedback.hidden = true;
     try {
-      removeReservationRevenues(reservationId);
+      const inspection = await inspectReservationDeletion(reservationId);
+      if (!inspection.ok) throw inspection.error;
+      const preview = inspection.preview;
+      const cancel = preview.action === "cancel";
+      if (cancel && preview.already_cancelled) {
+        window.alert("Reserva já cancelada. O histórico impede a exclusão definitiva.");
+        return;
+      }
+      const row = reservations.find(item => item.id === reservationId);
+      const label = [row?.clientName, row?.dataEntrada].filter(Boolean).join(" · ") || reservationId;
+      const question = cancel
+        ? "Há histórico vinculado. Cancelar esta reserva e preservar pagamentos, contratos e assinaturas?"
+        : "Excluir definitivamente esta reserva sem vínculos?";
+      if (!window.confirm(label + "\n\n" + question)) return;
+      const result = await confirmReservationDeletion(reservationId, preview);
+      if (!result.ok) throw result.error;
+      reservations = getStoredReservations();
+      renderReservations();
+      saveFeedback.textContent = cancel ? "Reserva cancelada. Histórico preservado." : "Reserva excluída.";
+      saveFeedback.hidden = false;
     } catch (error) {
-      window.alert(error.message);
-      return;
+      window.alert(error?.message || "Operação não confirmada. Confira os dados online.");
+    } finally {
+      deletingReservation = false;
     }
-    reservations = reservations.filter((reservation) => reservation.id !== reservationId);
-    saveStoredReservations(reservations);
-    renderReservations();
   }
 
   function createHeader() {
@@ -455,10 +469,6 @@ function createReservationListControls(onChange, onNavigate) {
 
 function getStoredReservations() {
   return getReservations();
-}
-
-function saveStoredReservations(reservations) {
-  saveReservations(reservations);
 }
 
 function getStoredClients() {

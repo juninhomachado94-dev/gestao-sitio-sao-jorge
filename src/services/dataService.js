@@ -46,6 +46,20 @@ export function saveClients(data) {
   writeValue(CLIENTS_STORAGE_KEY, sanitizeList(data, "clientes"));
 }
 
+// Local-only records can restrict an operation, never authorize it.
+function hasLocalHistory({ clientId, reservationId }) {
+  const read = (key, fallback) => JSON.parse(window.localStorage.getItem(key) ?? fallback);
+  const finance = read(FINANCE_STORAGE_KEY, "{}");
+  const lists = [read(CONTRACTS_STORAGE_KEY, "[]"),
+    read("sitio-sao-jorge-checkout-checklists", "[]"),
+    read("sitio-sao-jorge-checkout-occurrences", "[]"),
+    ...Object.keys(emptyFinance).map(key => finance[key] ?? [])];
+  if (clientId) lists.push(read(RESERVATIONS_STORAGE_KEY, "[]"));
+  return lists.some(list => list.some(row => clientId
+    ? String(row.clientId || row.client_id || "").trim().toLowerCase() === clientId.toLowerCase()
+    : String(row.reservationId || row.reservation_id || "").trim().toLowerCase() === reservationId.toLowerCase()));
+}
+
 export async function inspectClientDeletion(clientId) {
   return requestClientDeletion(clientId);
 }
@@ -54,8 +68,7 @@ export async function deleteClient(clientId, confirmation) {
   if (confirmation?.client_id !== clientId || confirmation?.can_delete !== true
     || !/^[a-f0-9]{32}$/.test(confirmation?.snapshot || "")
     || !Array.isArray(confirmation?.reservation_ids)
-    || confirmation.reservation_ids.some((id) => typeof id !== "string")
-    || new Set(confirmation.reservation_ids).size !== confirmation.reservation_ids.length) {
+    || confirmation.reservation_ids.length !== 0) {
     return { ok: false, error: new Error("Confira os vínculos e confirme a exclusão antes de continuar.") };
   }
   return requestClientDeletion(clientId, confirmation);
@@ -71,6 +84,9 @@ async function requestClientDeletion(clientId, confirmation = null) {
     const session = await supabase.auth.getSession();
     if (session.error || !session.data?.session || !currentSession()) {
       return { ok: false, error: new Error("Entre com sua sessão administrativa online para conferir os vínculos.") };
+    }
+    if (confirmation && hasLocalHistory({ clientId })) {
+      throw new Error("Cliente com vínculos neste dispositivo. Confira o histórico antes de excluir.");
     }
     const { data, error } = await supabase.rpc("delete_client_transaction", {
       p_client_id: clientId,
@@ -96,30 +112,20 @@ async function requestClientDeletion(clientId, confirmation = null) {
         || counts.some((key) => !Number.isSafeInteger(data.summary?.[key]) || data.summary[key] < 0)
         || links.some((key) => !Number.isSafeInteger(data.dependencies?.[key]) || data.dependencies[key] < 0)
         || data.summary.total !== data.reservation_ids.length
-        || (data.can_delete && (data.summary.invalid !== 0 || links.some((key) => data.dependencies[key] !== 0)))) {
+        || (data.can_delete && (data.summary.total !== 0 || data.summary.invalid !== 0 || links.some((key) => data.dependencies[key] !== 0)))) {
         throw new Error("Inventário incompleto. Exclusão bloqueada para preservar o histórico.");
       }
+      if (data.can_delete && hasLocalHistory({ clientId })) throw new Error("Há vínculos locais. Confira o histórico do cliente.");
       return { ok: true, preview: data };
     }
-    const expectedIds = new Set(confirmation.reservation_ids);
-    if (data.deleted !== true || data.snapshot !== confirmation.snapshot
-      || data.reservation_ids.length !== expectedIds.size
-      || data.reservation_ids.some((id) => !expectedIds.has(id))) {
+    if (data.deleted !== true || data.snapshot !== confirmation.snapshot || data.reservation_ids.length) {
       throw new Error("Exclusão não confirmada. Confira os registros online antes de repetir.");
     }
-    // Only acknowledged IDs leave the local view; no list-difference synchronization.
     try {
-      const readCache = (key) => {
-        const value = JSON.parse(window.localStorage.getItem(key) ?? "[]");
-        if (!Array.isArray(value)) throw new Error("Cache inválido; não sobrescrever.");
-        return value;
-      };
-      const nextReservations = readCache(RESERVATIONS_STORAGE_KEY).filter((item) => !expectedIds.has(item?.id));
-      const nextClients = readCache(CLIENTS_STORAGE_KEY).filter((item) => item?.id !== clientId);
+      const clients = JSON.parse(window.localStorage.getItem(CLIENTS_STORAGE_KEY) ?? "[]");
+      if (!Array.isArray(clients)) throw new Error("Cache inválido.");
       clientsMutationVersion += 1;
-      reservationsMutationVersion += 1;
-      writeValue(RESERVATIONS_STORAGE_KEY, nextReservations);
-      writeValue(CLIENTS_STORAGE_KEY, nextClients);
+      writeValue(CLIENTS_STORAGE_KEY, clients.filter(item => item?.id !== clientId));
     } catch {
       return { ok: false, serverConfirmed: true, error: new Error("Exclusão confirmada no servidor, mas o cache local não foi atualizado. Confira os dados online antes de repetir; não limpe o armazenamento.") };
     }
@@ -154,7 +160,10 @@ async function requestReservationDeletion(reservationId, preview = null) {
     if (authError || !auth?.session || !sessionActive()) {
       throw new Error("Entre com sua sessão administrativa online.");
     }
+    const localHistory = hasLocalHistory({ reservationId });
+    if (preview && preview.localHistory !== localHistory) throw new Error("Histórico local alterado. Confira novamente.");
     const { data, error } = await supabase.rpc("manage_reservation_deletion", {
+      p_local_history: localHistory,
       p_reservation_id: reservationId,
       p_expected_snapshot: preview?.snapshot ?? null,
       p_confirm: Boolean(preview),
@@ -166,14 +175,15 @@ async function requestReservationDeletion(reservationId, preview = null) {
       throw new Error("Resposta inesperada do servidor; confira os dados online.");
     }
     if (!preview) {
-      const keys = ["finance","contracts","photos","unresolvedHistory"];
+      const keys = ["finance","contracts","checklists","occurrences","photos","unresolvedHistory","payment"];
       if (data.confirmed !== false || !/^[a-f0-9]{32}$/.test(data.snapshot || "") ||
         !["delete","cancel"].includes(data.action) ||
         keys.some(key => !Number.isSafeInteger(data.dependencies?.[key]) || data.dependencies[key] < 0) ||
-        (data.action === "delete" && keys.some(key => data.dependencies[key] !== 0))) {
+        typeof data.already_cancelled !== "boolean" ||
+        (data.action === "delete" && (localHistory || keys.some(key => data.dependencies[key] !== 0)))) {
         throw new Error("Inventário incompleto; não foi possível liberar exclusão.");
       }
-      return { ok: true, preview: data };
+      return { ok: true, preview: { ...data, localHistory } };
     }
     if (data.confirmed !== true || data.action !== preview.action ||
       data.snapshot !== preview.snapshot) {
@@ -350,20 +360,35 @@ export function saveContracts(data) {
   writeValue(CONTRACTS_STORAGE_KEY, sanitizeList(data, "contratos"));
 }
 
-export function deleteContract(contractId) {
-  if (!contractId) {
-    return;
+async function runAdminDeletion(name, params) {
+  const active = captureAdminSession();
+  const supabase = await getSupabaseClient();
+  const { data: auth, error: authError } = await supabase.auth.getSession();
+  if (authError || !auth?.session || !active()) throw new Error("Entre com sua sessão administrativa online.");
+  const { data, error } = await supabase.rpc(name, params);
+  if (!active()) throw new Error("Sessão encerrada. Confira o estado online.");
+  if (error) throw new Error(error.message);
+  if (data?.ok !== true) throw new Error("Operação não confirmada. Confira os dados online.");
+  return data;
+}
+
+export async function deleteContract(contractId) {
+  if (!contractId) throw new Error("Contrato inválido.");
+  const readContracts = () => {
+    const rows = JSON.parse(window.localStorage.getItem(CONTRACTS_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(rows)) throw new Error("Cache de contratos inválido.");
+    return rows;
+  };
+  const contract = readContracts().find(row => row.id === contractId);
+  if (contract?.clientSignature || contract?.signedAt || contract?.status === "assinado") {
+    throw new Error("Contrato assinado deve ser preservado.");
   }
-
-  const contracts = sanitizeList(readList(CONTRACTS_STORAGE_KEY), "contratos")
-    .filter((contract) => contract.id !== contractId);
-
-  contractsMutationVersion += 1;
-  writeValue(CONTRACTS_STORAGE_KEY, contracts);
-
   if (useOnlineDatabase) {
-    deleteOnlineContract(contractId);
+    const data = await runAdminDeletion("delete_generated_contract", { p_contract_id: contractId });
+    if (data.contract_id !== contractId) throw new Error("Exclusão de contrato não confirmada.");
   }
+  contractsMutationVersion += 1;
+  writeValue(CONTRACTS_STORAGE_KEY, readContracts().filter(row => row.id !== contractId));
 }
 
 export async function refreshOnlineData() {
@@ -454,13 +479,18 @@ export function removeOwnerSignature() {
 
 export async function clearAllData({ keepOwnerSignature = false } = {}) {
   if (useOnlineDatabase) {
-    logSupabaseTableDiagnostics();
-    await clearSupabaseTables([
-      "generated_contracts",
-      "finance_entries",
-      "reservations",
-      "clients",
-    ]);
+    // Never erase local-only evidence the server cannot see.
+    const read = (key, fallback) => JSON.parse(window.localStorage.getItem(key) ?? fallback);
+    const finance = read(FINANCE_STORAGE_KEY, "{}");
+    if (Object.keys(emptyFinance).some(key => finance[key]?.length)
+      || read("sitio-sao-jorge-checkout-checklists", "[]").length
+      || read("sitio-sao-jorge-checkout-occurrences", "[]").length
+      || read(CONTRACTS_STORAGE_KEY, "[]").some(row => row.clientSignature || row.signedAt || row.status === "assinado")
+      || read(RESERVATIONS_STORAGE_KEY, "[]").some(row => Number(row.depositValue) > 0 || (row.paymentStatus && row.paymentStatus !== "Pendente"))) {
+      throw new Error("Limpeza bloqueada para preservar o histórico local.");
+    }
+    const data = await runAdminDeletion("clear_unprotected_data", { p_confirm: true });
+    if (data.cleared !== true) throw new Error("Limpeza não confirmada.");
   }
 
   clearLocalSystemData({ keepOwnerSignature });
@@ -554,52 +584,6 @@ function resetDataSyncState() {
   reservationsMutationVersion += 1;
   financeMutationVersion += 1;
   contractsMutationVersion += 1;
-}
-
-async function clearSupabaseTables(tableNames) {
-  const supabase = await getSupabaseClient();
-
-  for (const tableName of tableNames) {
-    console.log(`Iniciando limpeza da tabela Supabase: ${tableName}`);
-
-    const { data, error } = await supabase
-      .from(tableName)
-      .delete()
-      .gte("created_at", "1900-01-01")
-      .select("id");
-
-    console.log(`Resultado da limpeza da tabela ${tableName}:`, {
-      tableName,
-      data,
-      error,
-    });
-
-    if (error) {
-      console.error(`Erro detalhado ao limpar tabela ${tableName} no Supabase:`, {
-        tableName,
-        data,
-        error,
-        message: error.message,
-        code: error.code,
-        details: error.details,
-        hint: error.hint,
-      });
-      throw error;
-    }
-
-    console.log(`Tabela ${tableName} limpa no Supabase.`);
-  }
-
-  console.log("sincronizacao concluida");
-}
-
-function logSupabaseTableDiagnostics() {
-  console.log("Diagnóstico de nomes de tabelas usados na limpeza total:", {
-    clients: { usadoNaLimpeza: true },
-    reservations: { usadoNaLimpeza: true },
-    finance_entries: { usadoNaLimpeza: true },
-    generated_contracts: { usadoNaLimpeza: true },
-  });
 }
 
 function getOnlineClients() {
@@ -788,64 +772,6 @@ async function syncReservationsFromSupabase(localReservations = [], mutationVers
   }
 }
 
-async function syncReservationsToSupabase(reservations) {
-  const currentSession = captureAdminSession();
-  try {
-    const supabase = await getSupabaseClient();
-    if (!currentSession()) return;
-    const normalizedReservations = Array.isArray(reservations)
-      ? reservations.map(mapReservationToSupabase)
-      : [];
-
-    const { data: existingReservations, error: listError } = await supabase
-      .from("reservations")
-      .select("id");
-
-    if (listError) {
-      console.error("Erro ao listar reservas no Supabase para limpeza:", listError);
-      return;
-    }
-
-    if (!currentSession()) return;
-    const currentIds = new Set(normalizedReservations.map((reservation) => reservation.id));
-    const idsToDelete = (existingReservations || [])
-      .map((reservation) => reservation.id)
-      .filter((id) => id && !currentIds.has(id));
-
-    if (idsToDelete.length) {
-      const { error: deleteError } = await supabase
-        .from("reservations")
-        .delete()
-        .in("id", idsToDelete);
-
-      if (deleteError) {
-        console.error("Erro ao excluir reservas no Supabase:", deleteError);
-        return;
-      }
-    }
-
-    console.log("item removido do Supabase:", idsToDelete);
-
-    if (normalizedReservations.length) {
-      if (!currentSession()) return;
-      const { error } = await supabase
-        .from("reservations")
-        .upsert(normalizedReservations, { onConflict: "id" });
-
-      if (error) {
-        console.error("Erro ao salvar reservas no Supabase:", error);
-        return;
-      }
-    }
-
-    console.log("Itens salvos no Supabase:", normalizedReservations.length);
-    console.log("sincronizacao concluida");
-  } catch (error) {
-    console.error("Erro ao conectar com Supabase para salvar reservas:", error);
-    // Mantém os dados locais se o Supabase estiver indisponível.
-  }
-}
-
 async function syncFinanceFromSupabase(localFinance = emptyFinance, mutationVersion = financeMutationVersion, forceReplace = false) {
   const currentSession = captureAdminSession();
   try {
@@ -972,25 +898,6 @@ async function syncContractsToSupabase(contracts) {
   } catch (error) {
     console.error("Erro ao conectar com Supabase para salvar contratos:", error);
     // Mantém os dados locais se o Supabase estiver indisponível.
-  }
-}
-
-async function deleteOnlineContract(contractId) {
-  try {
-    const supabase = await getSupabaseClient();
-    const { error } = await supabase
-      .from("generated_contracts")
-      .delete()
-      .eq("id", contractId);
-
-    if (error) {
-      console.error("Erro ao excluir contrato no Supabase:", error);
-      return;
-    }
-
-    console.log("Contrato removido do Supabase:", contractId);
-  } catch (error) {
-    console.error("Erro ao conectar com Supabase para excluir contrato:", error);
   }
 }
 
