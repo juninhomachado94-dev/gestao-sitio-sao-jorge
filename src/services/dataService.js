@@ -129,6 +129,74 @@ async function requestClientDeletion(clientId, confirmation = null) {
   }
 }
 
+
+export async function inspectReservationDeletion(reservationId) {
+  return requestReservationDeletion(reservationId);
+}
+
+export async function confirmReservationDeletion(reservationId, preview) {
+  if (!preview || preview.reservation_id !== reservationId ||
+    !/^[a-f0-9]{32}$/.test(preview.snapshot || "") ||
+    !["delete", "cancel"].includes(preview.action)) {
+    return { ok: false, error: new Error("Confirmação de exclusão inválida.") };
+  }
+  return requestReservationDeletion(reservationId, preview);
+}
+
+async function requestReservationDeletion(reservationId, preview = null) {
+  const sessionActive = captureAdminSession();
+  if (!reservationId || !useOnlineDatabase || !sessionActive()) {
+    return { ok: false, error: new Error("É necessária uma sessão online válida.") };
+  }
+  try {
+    const supabase = await getSupabaseClient();
+    const { data: auth, error: authError } = await supabase.auth.getSession();
+    if (authError || !auth?.session || !sessionActive()) {
+      throw new Error("Entre com sua sessão administrativa online.");
+    }
+    const { data, error } = await supabase.rpc("manage_reservation_deletion", {
+      p_reservation_id: reservationId,
+      p_expected_snapshot: preview?.snapshot ?? null,
+      p_confirm: Boolean(preview),
+    });
+    if (!sessionActive()) throw new Error("Sessão encerrada; verifique o estado online.");
+    if (error) throw new Error(["PGRST202","42883"].includes(error.code)
+      ? "Exclusão segura de reservas ainda não instalada." : error.message);
+    if (data?.ok !== true || data.reservation_id !== reservationId) {
+      throw new Error("Resposta inesperada do servidor; confira os dados online.");
+    }
+    if (!preview) {
+      const keys = ["finance","contracts","photos","unresolvedHistory"];
+      if (data.confirmed !== false || !/^[a-f0-9]{32}$/.test(data.snapshot || "") ||
+        !["delete","cancel"].includes(data.action) ||
+        keys.some(key => !Number.isSafeInteger(data.dependencies?.[key]) || data.dependencies[key] < 0) ||
+        (data.action === "delete" && keys.some(key => data.dependencies[key] !== 0))) {
+        throw new Error("Inventário incompleto; não foi possível liberar exclusão.");
+      }
+      return { ok: true, preview: data };
+    }
+    if (data.confirmed !== true || data.action !== preview.action ||
+      data.snapshot !== preview.snapshot) {
+      throw new Error("Operação não confirmada; confira o banco antes de repetir.");
+    }
+    try {
+      const cache = JSON.parse(window.localStorage.getItem(RESERVATIONS_STORAGE_KEY) ?? "[]");
+      if (!Array.isArray(cache)) throw new Error("Cache inválido.");
+      const updated = data.action === "delete"
+        ? cache.filter(row => row?.id !== reservationId)
+        : cache.map(row => row?.id === reservationId ? { ...row, reservationStatus: "Cancelada" } : row);
+      reservationsMutationVersion += 1;
+      writeValue(RESERVATIONS_STORAGE_KEY, updated);
+    } catch {
+      return { ok: false, serverConfirmed: true, action: data.action,
+        error: new Error("Operação confirmada no banco; atualize a visualização. Não repita a operação.") };
+    }
+    return { ok: true, action: data.action, reservationId };
+  } catch (error) {
+    return { ok: false, error: new Error(error?.message || "Falha de conexão; confira online antes de repetir.") };
+  }
+}
+
 export function getReservations() {
   if (useOnlineDatabase) {
     return getOnlineReservations();
@@ -137,13 +205,9 @@ export function getReservations() {
   return sanitizeList(readList(RESERVATIONS_STORAGE_KEY), "reservas");
 }
 
-export function saveReservations(data) {
-  if (useOnlineDatabase) {
-    saveOnlineReservations(data);
-    return;
-  }
-
-  writeValue(RESERVATIONS_STORAGE_KEY, sanitizeList(data, "reservas"));
+export function saveReservations(_data) {
+  // Nunca sincronizar exclusões por diferença entre listas locais e dados reais.
+  throw new Error("Sincronização de reservas por listas desativada. Utilize operações individuais no servidor.");
 }
 
 export async function saveReservationTransaction(reservation, expectedReservation = null) {
@@ -573,18 +637,8 @@ function getOnlineReservations() {
   return localReservations;
 }
 
-function saveOnlineReservations(data) {
-  const previousLocalReservations = readList(RESERVATIONS_STORAGE_KEY);
-  const reservations = sanitizeList(data, "reservas");
-
-  reservationsMutationVersion += 1;
-  writeValue(RESERVATIONS_STORAGE_KEY, reservations);
-
-  if (!reservations.length && !previousLocalReservations.length && !hasLoadedReservationsFromSupabase) {
-    return;
-  }
-
-  syncReservationsToSupabase(reservations);
+function saveOnlineReservations(_data) {
+  throw new Error("Sincronização destrutiva de reservas desativada.");
 }
 
 function getOnlineFinance() {
