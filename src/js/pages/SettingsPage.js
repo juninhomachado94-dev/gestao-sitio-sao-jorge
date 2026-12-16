@@ -680,9 +680,9 @@ async function createBackupData(settings) {
   return {
     version: 2,
     exportedAt: new Date().toISOString(),
-    clientes: getClients(),
-    reservas: getReservations(),
-    financeiro: getFinance(),
+    clientes: getClients("all"),
+    reservas: getReservations("all"),
+    financeiro: getFinance({ includeArchived: true }),
     contratosGerados: getContracts(),
     modelosContrato: (await getContractTemplates()).map((template) => ({ ...template })),
     configuracoes: { ...settings },

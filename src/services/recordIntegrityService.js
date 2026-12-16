@@ -102,7 +102,7 @@ export function getHistoricalContracts(contracts = [], clients = [], reservation
 
 function filterValidLinkedRecords(records, clientIds, reservationIds) {
   return (Array.isArray(records) ? records : []).filter((record) => (
-    isValidLinkedRecord(record, clientIds, reservationIds)
+    record.archivedLink || isValidLinkedRecord(record, clientIds, reservationIds)
   ));
 }
 
@@ -132,5 +132,6 @@ function isUuid(value) {
 }
 
 function normalizeId(value) {
-  return String(value || "").trim();
+  const id = String(value || "").trim();
+  return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? id.toLowerCase() : id;
 }

@@ -26,6 +26,7 @@ export function createClientsPage() {
   let pageSize = 10;
   let currentPage = 1;
   let deletingClient = false;
+  let archived = false;
 
   const page = document.createElement("section");
   const header = createHeader();
@@ -51,7 +52,8 @@ export function createClientsPage() {
 
   function renderClients() {
     const terms = searchQuery.split(/\s+/).map(normalizeClientSearch).filter(Boolean);
-    const matchingClients = clients.filter((client) => {
+    const visible = archived ? getClients("archived") : clients;
+    const matchingClients = visible.filter((client) => {
       const fields = [client.name, client.phone, client.document].map(normalizeClientSearch);
       return terms.every((term) => fields.some((field) => field.includes(term)));
     }).sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? ""), "pt-BR", { sensitivity: "base" }));
@@ -65,7 +67,7 @@ export function createClientsPage() {
       onDelete: deleteClient,
       onHistory: openHistoryModal,
     }));
-    listControls.count.textContent = `Clientes cadastrados: ${clients.length} · Encontrados: ${matchingClients.length}`;
+    listControls.count.textContent = `${archived ? "Clientes arquivados" : "Clientes cadastrados"}: ${visible.length} · Encontrados: ${matchingClients.length}`;
     listControls.range.textContent = matchingClients.length
       ? `Exibindo ${start + 1}–${Math.min(start + pageSize, matchingClients.length)} de ${matchingClients.length}`
       : "Exibindo 0 de 0";
@@ -119,7 +121,18 @@ export function createClientsPage() {
       renderClients();
     });
     sizeLabel.append(sizeTitle, size);
-    toolbar.append(searchLabel, sizeLabel, count);
+    const scope = document.createElement("select");
+    scope.setAttribute("aria-label", "Exibir clientes");
+    scope.append(new Option("Clientes ativos", "active"), new Option("Arquivados", "archived"));
+    scope.addEventListener("change", () => {
+      archived = scope.value === "archived";
+      currentPage = 1;
+      renderClients();
+    });
+    const scopeLabel = document.createElement("label");
+    scopeLabel.className = "clients-page__page-size";
+    scopeLabel.append("Exibir", scope);
+    toolbar.append(searchLabel, sizeLabel, scopeLabel, count);
     pagination.className = "clients-page__pagination";
     pagination.setAttribute("aria-label", "Páginas de clientes");
     navigation.className = "clients-page__page-navigation";
@@ -131,7 +144,7 @@ export function createClientsPage() {
     next.addEventListener("click", () => { currentPage += 1; renderClients(); });
     navigation.append(previous, position, next);
     pagination.append(range, navigation);
-    return { toolbar, pagination, count, range, position, previous, next };
+    return { scope, toolbar, pagination, count, range, position, previous, next };
   }
 
   function openCreateModal() {
@@ -162,7 +175,7 @@ export function createClientsPage() {
   }
 
   function openHistoryModal(clientId) {
-    const client = clients.find((item) => item.id === clientId);
+    const client = getClients("archived").find((item) => item.id === clientId);
 
     if (!client) {
       return;
@@ -171,8 +184,8 @@ export function createClientsPage() {
     historyModal.open({
       client,
       history: buildClientHistory(client, {
-        reservations: getReservations(),
-        finance: getFinance(),
+        reservations: getReservations("all"),
+        finance: getFinance({ includeArchived: true }),
         contracts: getContracts(),
         checklists: getCheckoutChecklists(),
         occurrences: getCheckoutOccurrences(),
@@ -199,6 +212,8 @@ export function createClientsPage() {
       ];
     }
 
+    archived = false;
+    listControls.scope.value = "active";
     saveStoredClients(clients);
     closeModal();
     renderClients();
@@ -214,14 +229,14 @@ export function createClientsPage() {
         return;
       }
       const preview = inspection.preview;
-      const s = preview.summary;
-      const d = preview.dependencies;
-      const summary = `Reservas vinculadas: ${s.total}\nFuturas: ${s.future} · Em andamento: ${s.ongoing} · Passadas: ${s.past}\nConfirmadas: ${s.confirmed} · Canceladas: ${s.cancelled}\nPré-reservas: ${s.preReserved} · Reservadas: ${s.reserved}\nFinanceiro: ${d.finance} · Contratos: ${d.contracts}\nChecklists: ${d.checklists} · Ocorrências: ${d.occurrences} · Fotos: ${d.photos}\nHistóricos sem identificação: ${d.unresolvedHistory}`;
-      if (!preview.can_delete) {
-        window.alert(`${summary}\n\nExclusão bloqueada: há histórico, vínculos ou dados que precisam de revisão. Nenhum registro foi excluído.`);
-        return;
-      }
-      if (!window.confirm(`${summary}\n\nExcluir definitivamente o cliente ${clients.find(item => item.id === clientId)?.name || clientId}? Esta ação exige confirmação e será revalidada pelo servidor.`)) return;
+      const name = clients.find(item => item.id === clientId)?.name || clientId;
+      const linked = preview.reservation_ids.length;
+      const detail = linked === 1 ? "A reserva vinculada será arquivada e a data ficará livre."
+        : linked > 1 ? `As ${linked} reservas vinculadas serão arquivadas e as datas ficarão livres.` : "";
+      const question = preview.action === "archive"
+        ? [`Excluir ${name} da lista e arquivar o cadastro?`, detail, "Pagamentos e contratos serão preservados."].filter(Boolean).join(" ")
+        : `Excluir definitivamente o cliente ${name}?`;
+      if (!window.confirm(question)) return;
       const result = await deleteStoredClient(clientId, preview);
       if (!result.ok) {
         window.alert(result.error?.message || "Exclusão não confirmada. Cliente mantido na tela.");
@@ -332,17 +347,12 @@ function createClientsTable({ clients, emptyMessage, onEdit, onDelete, onHistory
 
     const actions = document.createElement("td");
     const actionsGroup = document.createElement("div");
-    const historyButton = document.createElement("button");
+
     const editButton = document.createElement("button");
     const deleteButton = document.createElement("button");
     actions.className = "clients-table__action-cell";
 
     actionsGroup.className = "clients-table__actions";
-
-    historyButton.className = "button button--secondary";
-    historyButton.type = "button";
-    historyButton.textContent = "Histórico";
-    historyButton.addEventListener("click", () => onHistory(client.id));
 
     editButton.className = "button button--secondary";
     editButton.type = "button";
@@ -355,7 +365,16 @@ function createClientsTable({ clients, emptyMessage, onEdit, onDelete, onHistory
     deleteButton.title = "Excluir cliente";
     deleteButton.addEventListener("click", () => onDelete(client.id));
 
-    actionsGroup.append(historyButton, editButton, deleteButton);
+    if (client.archivedAt) {
+      const view = document.createElement("button");
+      view.type = "button";
+      view.className = "button button--secondary";
+      view.textContent = "Consultar";
+      view.addEventListener("click", () => onHistory(client.id));
+      actionsGroup.append(view);
+    } else {
+      actionsGroup.append(editButton, deleteButton);
+    }
     actions.append(actionsGroup);
     row.append(actions);
     tbody.append(row);

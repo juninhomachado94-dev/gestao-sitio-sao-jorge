@@ -97,20 +97,22 @@ export function createReservationsPage() {
 
   function renderReservations() {
     const today = getReservationToday();
-    const validReservations = filterValidReservations(reservations, clients);
     const filters = listControls.values();
+    const archived = filters.view === "archived";
+    const visibleClients = archived ? getClients("all") : clients;
+    const validReservations = archived ? getReservations("archived") : filterValidReservations(reservations, clients);
     const terms = filters.search.split(/\s+/).map(normalizeReservationSearch).filter(Boolean);
-    const clientsById = new Map(clients.map((client) => [client.id, client]));
+    const clientsById = new Map(visibleClients.map((client) => [client.id, client]));
     const results = validReservations.filter((reservation) => {
       const endDate = reservation.dataSaida || reservation.dataEntrada;
       const fields = [
-        getDisplayClientName(reservation, clients, ""),
+        getDisplayClientName(reservation, visibleClients, ""),
         clientsById.get(reservation.clientId)?.phone,
         reservation.dataEntrada, reservation.dataSaida,
         formatDate(reservation.dataEntrada), formatDate(reservation.dataSaida),
       ].map(normalizeReservationSearch);
       return terms.every((term) => fields.some((field) => field.includes(term)))
-        && (filters.view === "all" || (filters.view === "upcoming" ? endDate >= today : endDate < today))
+        && (archived || filters.view === "all" || (filters.view === "upcoming" ? endDate >= today : endDate < today))
         && (!filters.from || reservation.dataEntrada >= filters.from)
         && (!filters.to || reservation.dataEntrada <= filters.to)
         && (!filters.reservationStatus || reservation.reservationStatus === filters.reservationStatus)
@@ -123,7 +125,7 @@ export function createReservationsPage() {
     tableHost.replaceChildren(createReservationsTable({
       reservations: results.slice(start, start + pageSize),
       emptyMessage: validReservations.length ? "Nenhuma reserva encontrada para esses filtros." : "Nenhuma reserva cadastrada",
-      clients,
+      clients: visibleClients,
       checklists,
       occurrences,
       onEdit: openEditModal,
@@ -133,7 +135,7 @@ export function createReservationsPage() {
     listControls.update({
       total: validReservations.length,
       confirmed: validReservations.filter((r) => r.reservationStatus === "Confirmada").length,
-      upcoming: validReservations.filter((r) => (r.dataSaida || r.dataEntrada) >= today).length,
+      upcoming: archived ? 0 : validReservations.filter((r) => (r.dataSaida || r.dataEntrada) >= today).length,
       count: results.length, start, pageSize, currentPage, totalPages,
     });
   }
@@ -229,6 +231,7 @@ export function createReservationsPage() {
         modal.showError(result.error?.message || "Não foi possível confirmar a gravação da reserva.");
         return;
       }
+      listControls.showActive();
       reservations = upsertById(reservations, result.reservation);
       isSaving = false;
       modal.setSaving(false);
@@ -292,22 +295,18 @@ export function createReservationsPage() {
       const inspection = await inspectReservationDeletion(reservationId);
       if (!inspection.ok) throw inspection.error;
       const preview = inspection.preview;
-      const cancel = preview.action === "cancel";
-      if (cancel && preview.already_cancelled) {
-        window.alert("Reserva já cancelada. O histórico impede a exclusão definitiva.");
-        return;
-      }
+      const archive = preview.action === "archive";
       const row = reservations.find(item => item.id === reservationId);
       const label = [row?.clientName, row?.dataEntrada].filter(Boolean).join(" · ") || reservationId;
-      const question = cancel
-        ? "Há histórico vinculado. Cancelar esta reserva e preservar pagamentos, contratos e assinaturas?"
-        : "Excluir definitivamente esta reserva sem vínculos?";
+      const question = archive
+        ? "Excluir da lista e liberar as datas? A reserva será arquivada com os pagamentos e contratos preservados."
+        : "Excluir definitivamente esta reserva e liberar as datas?";
       if (!window.confirm(label + "\n\n" + question)) return;
       const result = await confirmReservationDeletion(reservationId, preview);
       if (!result.ok) throw result.error;
       reservations = getStoredReservations();
       renderReservations();
-      saveFeedback.textContent = cancel ? "Reserva cancelada. Histórico preservado." : "Reserva excluída.";
+      saveFeedback.textContent = archive ? "Reserva arquivada. Datas liberadas." : "Reserva excluída.";
       saveFeedback.hidden = false;
     } catch (error) {
       window.alert(error?.message || "Operação não confirmada. Confira os dados online.");
@@ -420,7 +419,7 @@ function createReservationListControls(onChange, onNavigate) {
   const search = addField("search", "Buscar reserva", "search");
   search.placeholder = "Cliente, telefone ou data";
   search.autocomplete = "off";
-  addField("view", "Reservas", "select", [["all", "Todas"], ["upcoming", "Próximas e em andamento"], ["past", "Passadas"]]);
+  addField("view", "Reservas", "select", [["all", "Todas"], ["upcoming", "Próximas e em andamento"], ["past", "Passadas"], ["archived", "Arquivadas"]]);
   addField("from", "Entrada a partir de", "date");
   addField("to", "Entrada até", "date");
   addField("reservationStatus", "Status da reserva", "select", [["", "Todos"], ...reservationStatusOptions.map((s) => [s, s])]);
@@ -455,6 +454,7 @@ function createReservationListControls(onChange, onNavigate) {
   element.append(summary, toolbar, count);
   return {
     element, pagination,
+    showActive() { if (fields.view.value === "archived") fields.view.value = "all"; },
     values: () => Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, input.value])),
     update({ total, confirmed, upcoming, count: found, start, pageSize, currentPage, totalPages }) {
       [total, confirmed, upcoming].forEach((value, index) => { metrics[index].textContent = String(value); });
@@ -579,7 +579,8 @@ function createReservationsTable({ reservations, emptyMessage, clients, checklis
     deleteButton.textContent = "Excluir";
     deleteButton.addEventListener("click", () => onDelete(reservation.id));
 
-    actionsGroup.append(checkoutButton, editButton, deleteButton);
+    if (reservation.archivedAt) actionsGroup.textContent = "Arquivada";
+    else actionsGroup.append(checkoutButton, editButton, deleteButton);
     actions.append(actionsGroup);
     row.append(actions);
     tbody.append(row);

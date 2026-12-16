@@ -178,17 +178,65 @@ try {
   for (const id of ["checkout","photo"]) assert.equal((await reserve(id)).action,"cancel");
   console.log("OK stale confirmation, zero payment, optional checkout and storage");
 
+  await db.exec(`
+    alter table reservations add column event_type text,add column payment_method text,add column notes text;
+    alter table finance_entries add column type text,add column origin text,add column description text,
+      add column status text,add column payment_method text,add column payment_date date,add column notes text;
+    grant usage on schema auth to authenticated;
+    grant select,insert,update on finance_entries to authenticated;
+  `);
+  await db.exec(readFileSync(new URL("./save_reservation_transaction.sql",import.meta.url),"utf8"));
+  await db.exec(readFileSync(new URL("./operational_archive.sql",import.meta.url),"utf8"));
+  const remove = async (kind,id,preview,local=false) => (await rows(
+    "select remove_operational_record($1,$2,$3,$4) result",[kind,id,local,preview?.snapshot ?? null]))[0].result;
+  await db.exec("set role anon");
+  await assert.rejects(remove("client",free),/permission denied/);
+  await db.exec("reset role; set role authenticated; set test.uid='"+free+"'");
+  await assert.rejects(remove("reservation","both"),/obrigatório/);
+  await db.exec("set test.uid='"+admin+"'");
+  await assert.rejects(db.exec("update clients set archived_at=now()"),/autorização/);
+  const person = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+  await db.query("insert into clients(id,name) values($1,'Fictício')",[person]);
+  const booking = {client_id:person,client_name:"Fictício",start_date:"2032-06-01",end_date:"2032-06-02",
+    start_time:"09:00",end_time:"17:00",event_type:"Teste",total_value:100,deposit_value:25,
+    remaining_value:75,payment_method:"Pix",payment_status:"Sinal pago",reservation_status:"Confirmada",notes:""};
+  const create = id => rows("select save_reservation_transaction($1::jsonb,null)",[JSON.stringify({...booking,id})]);
+  await create("first");
+  await assert.rejects(create("second"),/reserva ativa/);
+  const pendingArchive = await remove("reservation","first");
+  assert.equal(pendingArchive.action,"archive");
+  await remove("reservation","first",pendingArchive);
+  await create("second");
+  await assert.rejects(db.exec("update reservations set reservation_status='Confirmada' where id='first'"),/arquivado/);
+  const personPreview = await remove("client",person);
+  assert.deepEqual(personPreview.reservation_ids,["second"]);
+  await db.exec("reset role");
+  const unchanged = await state();
+  await db.exec("begin");
+  await remove("client",person,personPreview);
+  const afterArchive = (await state())[0];
+  assert.ok(afterArchive.clients.find(c=>c.id===person).archived_at);
+  assert.ok(afterArchive.reservations.filter(r=>r.client_id===person).every(r=>r.archived_at && r.reservation_status==="Cancelada"));
+  assert.deepEqual(afterArchive.finance,unchanged[0].finance);
+  assert.deepEqual(afterArchive.contracts,unchanged[0].contracts);
+  await assert.rejects(create("third"),/cliente ativo/);
+  await db.exec("rollback");
+  assert.deepEqual(await state(),unchanged);
+  await db.exec("begin");
+  const staleClient = await remove("client",person);
+  await db.exec("update reservations set notes='outra edição' where id='second'");
+  await assert.rejects(remove("client",person,staleClient),/alterados/);
+  await db.exec("rollback");
+  console.log("OK creation, date reuse, client archive, stale confirmation, rollback, archive guards");
   const cache = new Map([["clientes",JSON.stringify([{id:client},{id:free}])],
-    ["reservas",JSON.stringify(before[0].reservations.map(r => ({id:r.id,reservationStatus:r.reservation_status})))],
+    ["reservas",JSON.stringify(before[0].reservations.map(r => ({id:r.id,clientId:r.client_id,dataEntrada:r.start_date,reservationStatus:r.reservation_status})))],
     ["sitio-sao-jorge-checkout-occurrences",'[{"reservationId":"local"}]']]);
   globalThis.window = { localStorage: { getItem:key=>cache.get(key), setItem:(k,v)=>cache.set(k,v) } };
   globalThis.fakeDb = {
     auth: {getSession:async()=>({data:{session:{}}})},
     rpc:async (name,args) => {
-      assert.ok(["delete_client_transaction","manage_reservation_deletion"].includes(name));
-      const preview = args.p_confirm ? {snapshot:args.p_expected_snapshot} : null;
-      return {data:name==="delete_client_transaction" ? await customer(args.p_client_id,preview)
-        : await reserve(args.p_reservation_id,preview,args.p_local_history)};
+      assert.equal(name,"remove_operational_record");
+      return {data:await remove(args.p_kind,args.p_id,{snapshot:args.p_expected_snapshot},args.p_local_history)};
     }
   };
   registerHooks({resolve(specifier, context, next) {
@@ -200,7 +248,7 @@ try {
   for (const id of ["clean","both","local"]) {
     const {preview,error} = await api.inspectReservationDeletion(id);
     assert.ok(preview,error?.message);
-    assert.equal(preview.action,id==="clean"?"delete":"cancel");
+    assert.equal(preview.action,id==="clean"?"delete":"archive");
     const result = await api.confirmReservationDeletion(id,preview);
     assert.ok(result.ok,result.error?.message);
   }
@@ -211,11 +259,56 @@ try {
   const expected = structuredClone(initial);
   expected[0].clients = expected[0].clients.filter(c=>c.id!==free);
   expected[0].reservations = expected[0].reservations.filter(r=>r.id!=="clean");
-  for (const row of expected[0].reservations) if (["both","local"].includes(row.id)) row.reservation_status="Cancelada";
+  for (const row of expected[0].reservations) if (["both","local"].includes(row.id)) {
+    row.reservation_status="Cancelada";
+    row.archived_at=(await state())[0].reservations.find(item=>item.id===row.id).archived_at;
+    assert.ok(row.archived_at);
+  }
   assert.deepEqual(await state(),expected);
   assert.deepEqual(JSON.parse(cache.get("clientes")),[{id:client}]);
-  assert.deepEqual(JSON.parse(cache.get("reservas")),expected[0].reservations.map(r=>({id:r.id,reservationStatus:r.reservation_status})));
+  assert.deepEqual(JSON.parse(cache.get("reservas")),expected[0].reservations.filter(r=>r.client_id!==person).map(r=>({id:r.id,clientId:r.client_id,dataEntrada:r.start_date,reservationStatus:r.reservation_status,...(r.archived_at?{archivedAt:r.archived_at}:{})})));
   console.log("OK service, cache, individual deletes, local history, payments and signatures");
+  // Exercise the same cached views used by the calendar, reminders and reports.
+  const ledgerKey = "sitio-sao-jorge-finance";
+  const ledger = {
+    revenues: [
+      {id:"settled",reservationId:"both",status:"recebido",value:50},
+      {id:"unpaid",reservationId:"both",status:"pendente",value:90},
+      {id:"active",reservationId:"paid",clientId:client,status:"pendente",value:10},
+    ],
+    fixedExpenses: [],
+    variableExpenses: [{id:"cost",reservationId:"both",status:"pago",value:15}],
+  };
+  cache.set(ledgerKey,JSON.stringify(ledger));
+  // Supply no response to background refresh. No network or live SDK.
+  fakeDb.from = () => ({select:()=>({order:async()=>({data:null})})});
+  const {filterFinanceForPrimaryViews} = await import("../src/services/recordIntegrityService.js");
+  const operational = () => filterFinanceForPrimaryViews(api.getFinance(),api.getClients(),api.getReservations());
+  assert.deepEqual(api.getReservations("archived").map(r=>r.id),["both","local"]);
+  assert.ok(!api.getReservations().some(r=>["clean","both","local"].includes(r.id)));
+  assert.deepEqual(operational().revenues.map(r=>r.value),[50,10]);
+  assert.equal(operational().variableExpenses[0].value,15);
+  assert.deepEqual(api.getFinance({includeArchived:true}),ledger);
+  const originalCache = new Map(cache);
+  await db.exec("begin");
+  const clientReview = await api.inspectClientDeletion(client);
+  assert.equal(clientReview.preview.action,"archive");
+  const archivedClient = await api.deleteClient(client,clientReview.preview);
+  assert.ok(archivedClient.ok,archivedClient.error?.message);
+  assert.equal(api.getClients().length,0);
+  assert.equal(api.getClients("archived")[0].id,client);
+  assert.equal(api.getReservations().length,0);
+  assert.deepEqual(operational().revenues.map(r=>r.value),[50]);
+  assert.deepEqual(JSON.parse(cache.get(ledgerKey)),ledger);
+  const preservedState = (await state())[0];
+  for (const key of ["finance","contracts","audit"]) assert.deepEqual(preservedState[key],initial[0][key]);
+  assert.ok(preservedState.reservations.filter(r=>r.client_id.toLowerCase()===client).every(r=>r.archived_at && r.reservation_status==="Cancelada"));
+  assert.ok(preservedState.reservations.some(r=>r.id==="second" && !r.archived_at));
+  await db.exec("rollback");
+  cache.clear();
+  for (const [key,value] of originalCache) cache.set(key,value);
+  cache.delete(ledgerKey);
+  console.log("OK operational views, archived search, pending charges excluded, receipts and expenses retained");
   const key = "sitio-sao-jorge-generated-contracts";
   cache.set(key,JSON.stringify([{id:"draft"},{id:"g"}]));
   const cached = new Map(cache);
@@ -248,7 +341,7 @@ try {
     let action = "delete";
     const alerts = [];
     const prompts = [];
-    const inspect = async () => ({ok:true,preview:{action,can_delete:true,summary:{total:0},dependencies:{}}});
+    const inspect = async () => ({ok:true,preview:{action,reservation_ids:[]}});
     const confirm = async () => { calls++; return {ok:success,error:new Error("recusada")}; };
     const render = () => { renders++; };
     const scope = {
@@ -272,13 +365,13 @@ try {
     assert.equal(renders,1);
     assert.match(prompts.at(-1),/Excluir definitivamente/);
     if (kind==="Reservation") {
-      action="cancel";
+      action="archive";
       await click("x");
-      assert.match(prompts.at(-1),/Cancelar esta reserva/);
-      assert.match(scope.saveFeedback.textContent,/cancelada/);
+      assert.match(prompts.at(-1),/liberar as datas/);
+      assert.match(scope.saveFeedback.textContent,/arquivada/);
     }
   }
-  console.log("OK page callbacks, dismissal, double click, refusal, delete and cancel prompts");
+  console.log("OK page callbacks, dismissal, double click, refusal, delete and archive prompts");
 } catch (e) {
   console.error(e.query,e.message,e.where,e.position,e.stack?.slice(0,500));
   process.exitCode=1;
