@@ -25,11 +25,6 @@ export const navigationItems = [
     icon: "O",
   },
   {
-    id: "marketing",
-    label: "Marketing",
-    icon: "M",
-  },
-  {
     id: "financeiro",
     label: "Financeiro",
     icon: "F",
