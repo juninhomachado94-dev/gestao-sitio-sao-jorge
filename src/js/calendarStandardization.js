@@ -1,8 +1,3 @@
-const currentMonthFormatter = new Intl.DateTimeFormat("pt-BR", {
-  month: "long",
-  year: "numeric",
-});
-
 function normalizeText(value) {
   return String(value || "")
     .normalize("NFD")
@@ -108,81 +103,8 @@ function enhanceReservationCalendar() {
   ensureCurrentMonthButton();
 }
 
-function hasPromotion(dateCard) {
-  return Boolean(dateCard.querySelector(".commercial-opportunity__status--promoted"));
-}
-
-function enhanceCommercialCalendar() {
-  const commercialCalendar = document.querySelector(".commercial-calendar");
-  const grid = commercialCalendar?.querySelector(".commercial-calendar__grid");
-  const weekdays = commercialCalendar?.querySelector(".commercial-calendar__weekdays");
-
-  commercialCalendar?.classList.add("calendar-shell");
-  grid?.classList.add("calendar-grid", "calendar-grid--commercial");
-  weekdays?.classList.add("calendar-grid", "calendar-grid--weekdays");
-
-  commercialCalendar?.querySelectorAll(".commercial-day").forEach((day) => {
-    day.classList.add("calendar-day-card");
-    day.querySelector(".commercial-day__number")?.classList.add("calendar-day-number");
-  });
-
-  commercialCalendar?.querySelectorAll(".commercial-badge").forEach((badge) => {
-    badge.classList.add("calendar-badge");
-  });
-
-  document.querySelectorAll(".commercial-opportunity").forEach((card) => {
-    if (card.querySelector(".commercial-opportunity__date")) {
-      return;
-    }
-
-    const title = card.querySelector("h4");
-    const meta = card.querySelector("p");
-    const metaText = meta?.textContent || "";
-    const dateMatch = metaText.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-
-    if (!title || !dateMatch) {
-      return;
-    }
-
-    const [, day, month] = dateMatch;
-    const dateBlock = document.createElement("div");
-    const dayElement = document.createElement("strong");
-    const monthElement = document.createElement("span");
-
-    dateBlock.className = "commercial-opportunity__date";
-    dayElement.textContent = day;
-    monthElement.textContent = currentMonthFormatter
-      .format(new Date(Number(dateMatch[3]), Number(month) - 1, 1))
-      .slice(0, 3);
-
-    dateBlock.append(dayElement, monthElement);
-    card.prepend(dateBlock);
-  });
-
-  document.querySelectorAll(".commercial-opportunity").forEach((card) => {
-    const text = card.querySelector(".commercial-opportunity__text");
-    const meta = text?.querySelector("p");
-
-    if (!text || text.querySelector(".commercial-opportunity__status")) {
-      return;
-    }
-
-    const status = document.createElement("p");
-    const promoted = hasPromotion(card);
-
-    status.className = `commercial-opportunity__status commercial-opportunity__status--${promoted ? "promoted" : "open"}`;
-    status.textContent = `Status: ${promoted ? "com campanha" : "sem campanha"}`;
-    meta?.after(status);
-  });
-}
-
-function enhanceCalendars() {
-  enhanceReservationCalendar();
-  enhanceCommercialCalendar();
-}
-
-const observer = new MutationObserver(() => enhanceCalendars());
+const observer = new MutationObserver(() => enhanceReservationCalendar());
 observer.observe(document.body, { childList: true, subtree: true });
 
-document.addEventListener("DOMContentLoaded", enhanceCalendars);
-enhanceCalendars();
+document.addEventListener("DOMContentLoaded", enhanceReservationCalendar);
+enhanceReservationCalendar();

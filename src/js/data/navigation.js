@@ -20,11 +20,6 @@ export const navigationItems = [
     icon: "A",
   },
   {
-    id: "calendario-comercial",
-    label: "Calendário Comercial",
-    icon: "O",
-  },
-  {
     id: "financeiro",
     label: "Financeiro",
     icon: "F",

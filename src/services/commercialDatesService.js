@@ -3,18 +3,6 @@ import { supabase } from "./supabaseClient.js";
 const STORAGE_KEY = "sitio-sao-jorge-commercial-dates";
 let isSyncing = false;
 
-export const commercialDateTypes = [
-  "nacional",
-  "estadual",
-  "municipal",
-  "ponto_facultativo",
-  "data_comercial",
-  "promocao",
-];
-
-export const opportunityLevels = ["alta", "media", "baixa"];
-export const promotionStatuses = ["planejada", "publicada", "finalizada"];
-
 export function getCommercialDates() {
   const dates = readCommercialDates();
   syncCommercialDatesFromSupabase();
@@ -22,7 +10,7 @@ export function getCommercialDates() {
   return dates;
 }
 
-export async function loadCommercialDates(year = new Date().getFullYear()) {
+async function loadCommercialDates(year = new Date().getFullYear()) {
   try {
     const { data, error } = await supabase
       .from("commercial_dates")
@@ -45,65 +33,6 @@ export async function loadCommercialDates(year = new Date().getFullYear()) {
     console.error("Erro ao conectar com Supabase para calendário comercial:", error);
     return ensureCommercialDatesSeed(year);
   }
-}
-
-export async function saveCommercialDate(date) {
-  const normalizedDate = normalizeCommercialDate(date);
-  writeCommercialDates(upsertLocalCommercialDate(normalizedDate));
-
-  try {
-    const { error } = await supabase
-      .from("commercial_dates")
-      .upsert(mapCommercialDateToSupabase(normalizedDate), { onConflict: "id" });
-
-    if (error) {
-      console.error("Erro ao salvar data comercial no Supabase:", error);
-      return { ok: false, error, date: normalizedDate };
-    }
-
-    return { ok: true, error: null, date: normalizedDate };
-  } catch (error) {
-    console.error("Erro ao conectar com Supabase para salvar data comercial:", error);
-    return { ok: false, error, date: normalizedDate };
-  }
-}
-
-export async function deleteCommercialDate(dateId) {
-  writeCommercialDates(readCommercialDates().filter((date) => date.id !== dateId));
-
-  try {
-    const { error } = await supabase
-      .from("commercial_dates")
-      .delete()
-      .eq("id", dateId);
-
-    if (error) {
-      console.error("Erro ao excluir data comercial no Supabase:", error);
-      return { ok: false, error };
-    }
-
-    return { ok: true, error: null };
-  } catch (error) {
-    console.error("Erro ao conectar com Supabase para excluir data comercial:", error);
-    return { ok: false, error };
-  }
-}
-
-export async function saveCommercialPromotion(dateId, promotion) {
-  const currentDate = readCommercialDates().find((date) => date.id === dateId);
-
-  if (!currentDate) {
-    return { ok: false, error: new Error("Data comercial não encontrada") };
-  }
-
-  return saveCommercialDate({
-    ...currentDate,
-    promotionTitle: promotion.promotionTitle,
-    promotionMessage: promotion.promotionMessage,
-    promotionStatus: promotion.promotionStatus,
-    promotionNote: promotion.promotionNote || currentDate.promotionNote,
-    suggestedPrice: promotion.suggestedPrice || currentDate.suggestedPrice,
-  });
 }
 
 export function buildCommercialAlerts(referenceDate = new Date(), dates = getCommercialDates(), selectedMonth = null) {
@@ -284,15 +213,6 @@ function getFallbackCommercialDates(year) {
     promotionNote: "",
     ...date,
   }));
-}
-
-function upsertLocalCommercialDate(date) {
-  const dates = readCommercialDates();
-  const exists = dates.some((item) => item.id === date.id);
-
-  return exists
-    ? dates.map((item) => (item.id === date.id ? date : item))
-    : [date, ...dates];
 }
 
 function normalizeCommercialDates(dates) {
