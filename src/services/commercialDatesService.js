@@ -123,26 +123,6 @@ export function buildCommercialAlerts(referenceDate = new Date(), dates = getCom
     }));
 }
 
-export function getMonthCommercialSummary({ dates, reservations, revenues, selectedMonth }) {
-  const monthDates = dates.filter((date) => isDateInMonth(date.date, selectedMonth));
-  const holidayDates = monthDates.filter((date) => date.type !== "promocao");
-  const rentedHolidays = holidayDates.filter((date) => hasReservationOnDate(reservations, date.date));
-  const freeHolidays = holidayDates.filter((date) => !hasReservationOnDate(reservations, date.date));
-  const holidayRevenue = revenues
-    .filter((revenue) => holidayDates.some((date) => sameDate(getFinanceEntryDate(revenue), date.date)))
-    .reduce((sum, revenue) => sum + Number(revenue.value ?? revenue.amount ?? 0), 0);
-  const lostOpportunity = freeHolidays.reduce((sum, date) => sum + Number(date.suggestedPrice || 0), 0);
-
-  return {
-    monthDates,
-    holidayDates,
-    rentedHolidays,
-    freeHolidays,
-    holidayRevenue,
-    lostOpportunity,
-  };
-}
-
 async function syncCommercialDatesFromSupabase() {
   if (isSyncing) {
     return;
@@ -410,33 +390,6 @@ function isCommercialAlertRelevant(date, today, selectedMonth) {
 
 function hasPromotion(date) {
   return Boolean(date.promotionTitle || date.promotionStatus === "publicada" || date.type === "promocao");
-}
-
-function hasReservationOnDate(reservations, dateValue) {
-  return reservations.some((reservation) => {
-    if (reservation.reservationStatus === "Cancelada") {
-      return false;
-    }
-
-    const targetDate = buildDate(dateValue);
-    const start = buildDate(reservation.dataEntrada);
-    const end = buildDate(reservation.dataSaida || reservation.dataEntrada);
-
-    return targetDate >= start && targetDate <= end;
-  });
-}
-
-function getFinanceEntryDate(revenue) {
-  return revenue.date || revenue.paymentDate || revenue.dueDate || revenue.dataEntrada || revenue.createdAt || "";
-}
-
-function isDateInMonth(value, selectedMonth) {
-  const date = buildDate(value);
-  return date.getFullYear() === selectedMonth.getFullYear() && date.getMonth() === selectedMonth.getMonth();
-}
-
-function sameDate(first, second) {
-  return first && second && first.slice(0, 10) === second.slice(0, 10);
 }
 
 function differenceInDays(first, second) {

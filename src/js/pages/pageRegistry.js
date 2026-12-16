@@ -8,7 +8,6 @@ import { createMarketingPage } from "./MarketingPage.js";
 import { createReservationsPage } from "./ReservationsPage.js";
 import { createSettingsPage } from "./SettingsPage.js";
 import { createSimplePage } from "./SimplePage.js";
-import { createStrategicReportPage } from "./StrategicReportPage.js";
 
 export const pageRegistry = {
   dashboard: createDashboardPage,
@@ -18,7 +17,6 @@ export const pageRegistry = {
   "calendario-comercial": createCommercialCalendarPage,
   marketing: createMarketingPage,
   financeiro: createFinancePage,
-  "relatorio-estrategico": createStrategicReportPage,
   contratos: createContractsPage,
   configuracoes: createSettingsPage,
 };

@@ -35,11 +35,6 @@ export const navigationItems = [
     icon: "F",
   },
   {
-    id: "relatorio-estrategico",
-    label: "Relatório Estratégico",
-    icon: "E",
-  },
-  {
     id: "contratos",
     label: "Contratos",
     icon: "T",

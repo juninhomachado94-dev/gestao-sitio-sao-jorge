@@ -183,22 +183,6 @@ export function buildReservationCheckoutSummary(reservation, checklists, occurre
   };
 }
 
-export function buildCheckoutStrategicIndicators({ occurrences, selectedMonth }) {
-  const monthOccurrences = occurrences.filter((occurrence) => isDateInMonth(occurrence.occurrenceDate, selectedMonth));
-  const damageTotal = monthOccurrences.reduce((sum, occurrence) => sum + Number(occurrence.damageValue || 0), 0);
-  const clients = countBy(monthOccurrences, "clientId");
-  const types = countBy(monthOccurrences, "type");
-  const delays = monthOccurrences.filter((occurrence) => occurrence.type === "atraso na saída").length;
-
-  return {
-    monthOccurrences,
-    damageTotal,
-    recurrentDelays: delays,
-    topClients: Array.from(clients.entries()).sort((a, b) => b[1] - a[1]),
-    commonTypes: Array.from(types.entries()).sort((a, b) => b[1] - a[1]),
-  };
-}
-
 async function syncChecklistsFromSupabase() {
   if (!tableAvailability.checklists) {
     return;
@@ -354,23 +338,6 @@ function upsertById(items, item) {
 
 function countCheckedItems(items) {
   return Object.values(normalizeChecklistItems(items)).filter(Boolean).length;
-}
-
-function countBy(items, key) {
-  return items.reduce((map, item) => {
-    const value = item[key] || "não informado";
-    map.set(value, (map.get(value) || 0) + 1);
-    return map;
-  }, new Map());
-}
-
-function isDateInMonth(value, selectedMonth) {
-  if (!value) {
-    return false;
-  }
-
-  const date = new Date(`${value}T00:00:00`);
-  return date.getFullYear() === selectedMonth.getFullYear() && date.getMonth() === selectedMonth.getMonth();
 }
 
 function readList(key) {
